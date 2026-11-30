@@ -101,7 +101,7 @@
   - **Суть:** Вызов `canonicalize()` / `metadata()` на `\\attacker.example\share\x` инициирует исходящее SMB-соединение (порт 445), раскрывая NTLMv2-хеш пользователя и блокируя поток до таймаута SMB.
   - **Решение:** Отклонять `Prefix::UNC` / `Prefix::VerbatimUNC` и префиксы `\\` / `//` до любых обращений к ФС (если сам `root` проекта не является UNC-путём).
 
-- [ ] **P0-4. Раскрытие произвольной директории в `browser_navigate` при `thread_id: None` и отсутствие CSP для `.svg`**
+- [x] **P0-4. Раскрытие произвольной директории в `browser_navigate` при `thread_id: None` и отсутствие CSP для `.svg`**
   - **Где:** [src-tauri/src/browser/mod.rs](../src-tauri/src/browser/mod.rs) (`L173-197`, `L284-342`, `L571-597`).
   - **Суть:** При `thread_id: None` локальный путь регистрирует `candidate.parent()` как HTTP-корень `StaticServer`; при открытии `.svg` без `Content-Security-Policy` встроенный `<script>` выполняется в origin превью-сервера.
   - **Решение:** Запретить fallback на `candidate.parent()` без `thread_id` (ограничивать `global_workspace_root()`) и отдавать `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:` для `.svg`.

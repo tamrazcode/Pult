@@ -8,8 +8,8 @@
 //!
 //! Security: the server binds 127.0.0.1 on a random port, every URL carries a
 //! 128-bit random token, and every request is canonicalized and must stay
-//! inside the registered root (workspace root for project files, otherwise the
-//! file's own directory).
+//! inside the registered root (the thread's workspace root, or the global
+//! workspace root when the navigation has no thread).
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -295,50 +295,70 @@ fn resolve_local(
     {
         return Err("unsupported browser target".to_string());
     }
-    let mut candidate = if lower.starts_with("file://") {
+    let is_file_url = lower.starts_with("file://");
+    let parsed = if is_file_url {
         Url::parse(raw)
             .ok()
             .and_then(|url| url.to_file_path().ok())
             .ok_or_else(|| "invalid file URL".to_string())?
     } else {
-        let mut path = PathBuf::from(raw);
-        if path.is_relative() {
-            let thread_id = thread_id.ok_or_else(|| "no thread for a relative path".to_string())?;
-            let thread = runtime
-                .store()
-                .get_thread(thread_id)
-                .map_err(|e| format!("thread: {e}"))?;
-            path = runtime
-                .workspace_root_for(&thread)
-                .map_err(|e| format!("workspace: {e}"))?
-                .join(path);
-        }
-        path
+        PathBuf::from(raw)
     };
-    if candidate.components().any(|c| c == Component::ParentDir) {
+    let relative = !is_file_url && parsed.is_relative();
+    if relative && thread_id.is_none() {
+        return Err("no thread for a relative path".to_string());
+    }
+    // Check the parsed form before joining: `PathBuf::push` can normalize `..`
+    // under a canonical Windows verbatim root. A drive-relative path (`C:foo`)
+    // resolves against a per-drive cwd, so it is never previewable.
+    if matches!(parsed.components().next(), Some(Component::Prefix(_)))
+        && !matches!(parsed.components().nth(1), Some(Component::RootDir))
+    {
         return Err("path escapes the preview root".to_string());
     }
+    if parsed.components().any(|c| c == Component::ParentDir) {
+        return Err("path escapes the preview root".to_string());
+    }
+    // One trusted root per navigation: the thread's workspace, or the global
+    // workspace when no thread was supplied. Failures are reported, never
+    // replaced by a wider directory.
+    let trusted_root = match thread_id {
+        Some(id) => {
+            let thread = runtime
+                .store()
+                .get_thread(id)
+                .map_err(|e| format!("thread: {e}"))?;
+            runtime
+                .workspace_root_for(&thread)
+                .map_err(|e| format!("workspace: {e}"))?
+        }
+        None => runtime
+            .global_workspace_root()
+            .map_err(|e| format!("workspace: {e}"))?,
+    };
+    let trusted_root = trusted_root
+        .canonicalize()
+        .map_err(|e| format!("workspace: {e}"))?;
+    // Network syntax is rejected before the candidate reaches the filesystem;
+    // a file URL can name a UNC path even though the raw form above did not.
+    if crate::workspace::network_path_blocked(Some(&trusted_root), &parsed) {
+        return Err("network paths are not previewable".to_string());
+    }
+    let mut candidate = if relative {
+        trusted_root.join(parsed)
+    } else {
+        parsed
+    };
     candidate = candidate
         .canonicalize()
         .map_err(|e| format!("file not found: {e}"))?;
     if !candidate.is_file() {
         return Err("target is not a file".to_string());
     }
-    let workspace = thread_id
-        .and_then(|id| runtime.store().get_thread(id).ok())
-        .and_then(|thread| runtime.workspace_root_for(&thread).ok())
-        .and_then(|root| root.canonicalize().ok());
-    let root = match workspace {
-        // Never widen the served area to the file's parent: a path outside the
-        // project must be opened explicitly, not silently expose its directory.
-        Some(workspace) if candidate.starts_with(&workspace) => workspace,
-        Some(_) => return Err("file is outside the project workspace".to_string()),
-        None => candidate
-            .parent()
-            .ok_or_else(|| "file has no parent".to_string())?
-            .to_path_buf(),
-    };
-    Ok((root, candidate))
+    if !candidate.starts_with(&trusted_root) {
+        return Err("file is outside the project workspace".to_string());
+    }
+    Ok((trusted_root, candidate))
 }
 
 #[derive(Default)]
@@ -484,11 +504,9 @@ impl StaticServer {
         };
         let mime = mime_for(&target);
         if method == "HEAD" {
-            let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\r\n",
-                body.len()
-            );
-            stream.write_all(header.as_bytes()).await?;
+            stream
+                .write_all(response_header(200, mime, body.len()).as_bytes())
+                .await?;
             return Ok(());
         }
         respond(&mut stream, 200, mime, &body).await
@@ -532,6 +550,13 @@ async fn respond(
     body: &[u8],
 ) -> io::Result<()> {
     use tokio::io::AsyncWriteExt;
+    let header = response_header(status, mime, body.len());
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(body).await?;
+    Ok(())
+}
+
+fn response_header(status: u16, mime: &str, content_length: usize) -> String {
     let reason = match status {
         200 => "OK",
         403 => "Forbidden",
@@ -541,13 +566,16 @@ async fn respond(
         413 => "Payload Too Large",
         _ => "Internal Server Error",
     };
-    let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(header.as_bytes()).await?;
-    stream.write_all(body).await?;
-    Ok(())
+    // SVG can carry scripts; restrict its document policy while preserving
+    // HTML previews.
+    let policy = if mime == "image/svg+xml" {
+        "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:\r\n"
+    } else {
+        ""
+    };
+    format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {mime}\r\nContent-Length: {content_length}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n{policy}\r\n"
+    )
 }
 
 fn safe_join(root: &Path, relative: &str) -> Option<PathBuf> {
@@ -698,6 +726,11 @@ mod tests {
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("index.html"), b"<h1>hi</h1>").unwrap();
         std::fs::write(root.join("sub/app.js"), b"export const x = 1;").unwrap();
+        std::fs::write(
+            root.join("icon.svg"),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#,
+        )
+        .unwrap();
         std::fs::write(root.join("secret.txt"), b"nope").unwrap();
 
         let server = StaticServer::start().await.unwrap();
@@ -708,7 +741,7 @@ mod tests {
             .to_string();
         let path = url.trim_start_matches(&server.base);
 
-        let fetch = |request_path: String| {
+        let fetch = |method: &'static str, request_path: String| {
             let port = url
                 .trim_start_matches("http://127.0.0.1:")
                 .split('/')
@@ -722,7 +755,7 @@ mod tests {
                         .unwrap();
                 stream
                     .write_all(
-                        format!("GET {request_path} HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        format!("{method} {request_path} HTTP/1.1\r\nHost: localhost\r\n\r\n")
                             .as_bytes(),
                     )
                     .await
@@ -733,21 +766,37 @@ mod tests {
             }
         };
 
-        let ok = fetch(path.to_string()).await;
+        let ok = fetch("GET", path.to_string()).await;
         assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
         assert!(ok.contains("export const x = 1;"));
         assert!(ok.contains("text/javascript"));
 
-        let with_query = fetch(format!("{path}?v=1")).await;
+        let with_query = fetch("GET", format!("{path}?v=1")).await;
         assert!(with_query.starts_with("HTTP/1.1 200"), "{with_query}");
         assert!(with_query.contains("export const x = 1;"));
 
-        let forbidden = fetch(format!("/{token}/../secret.txt")).await;
+        let forbidden = fetch("GET", format!("/{token}/../secret.txt")).await;
         assert!(forbidden.starts_with("HTTP/1.1 403"), "{forbidden}");
 
-        let unknown = fetch("/not-a-token/index.html".to_string()).await;
+        let unknown = fetch("GET", "/not-a-token/index.html".to_string()).await;
         assert!(unknown.starts_with("HTTP/1.1 404"), "{unknown}");
+        let svg_path = format!("/{token}/icon.svg");
+        let svg_get = fetch("GET", svg_path.clone()).await;
+        let svg_head = fetch("HEAD", svg_path).await;
         let _ = std::fs::remove_dir_all(&root);
+
+        assert!(!ok.contains("Content-Security-Policy:"));
+        let policy = "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:";
+        for response in [&svg_get, &svg_head] {
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(response.contains(policy), "{response}");
+        }
+        assert!(svg_get
+            .split_once("\r\n\r\n")
+            .unwrap()
+            .1
+            .starts_with("<svg"));
+        assert!(svg_head.ends_with("\r\n\r\n"));
     }
 
     #[tokio::test]
