@@ -217,6 +217,11 @@ export function readImageDataUrl(path: string, threadId?: string): Promise<strin
   return invokeRequired<string>("read_image_data_url", { path, threadId: threadId ?? null });
 }
 
+/** Raw base64 bytes of one file-backed transcript image. */
+export function readHistoryImage(attachmentId: string): Promise<string> {
+  return invokeRequired<string>("read_history_image", { attachmentId });
+}
+
 export interface AttachmentStatus {
   path: string;
   exists: boolean;

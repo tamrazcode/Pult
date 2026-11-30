@@ -6,7 +6,6 @@
 //! serde, so round-trips are lossless.
 
 use rusqlite::{params, Row};
-use serde_json::json;
 
 use crate::events::Event;
 use crate::PultError;
@@ -216,8 +215,9 @@ fn read_events(
     Ok(events)
 }
 
-/// Rebuilds an `Event` from stored columns: the kind tag and payload JSON are
-/// merged with id/run_id/seq/ts into the tagged JSON shape and deserialized.
+/// Rebuilds an `Event` from stored columns. The kind tag and payload JSON are
+/// decoded straight into the typed `EventKind`: no intermediate
+/// `serde_json::Value` of the payload or of the tagged event is built.
 fn decode_event(
     id: String,
     run_id: String,
@@ -226,38 +226,85 @@ fn decode_event(
     kind: &str,
     payload: &str,
 ) -> Result<Event, PultError> {
+    let seq = u64::try_from(seq)
+        .map_err(|_| PultError::store(format!("decode event seq (id {id}): {seq} is not a u64")))?;
     // A historical row that no longer fits the event model must not kill the
     // whole thread: replace only that row with a visible notice.
-    let notice = |reason: &str| -> Result<Event, PultError> {
-        serde_json::from_value(json!({
-            "id": id.clone(),
-            "runId": run_id.clone(),
-            "seq": seq,
-            "ts": ts,
-            "kind": "notice",
-            "payload": {
-                "level": "warning",
-                "message": format!("A historical event could not be read ({reason})."),
-            },
-        }))
-        .map_err(|e| PultError::store(format!("decode notice (id {id}): {e}")))
+    let notice = |reason: &str| Event {
+        id: id.clone(),
+        run_id: run_id.clone(),
+        seq,
+        ts,
+        kind: crate::events::EventKind::Notice {
+            level: "warning".to_string(),
+            message: format!("A historical event could not be read ({reason})."),
+        },
     };
     // Multi-megabyte image/tool rows are rare; parse the normal ones directly.
     // The UI cap trims what is actually sent to the WebView.
     if payload.len() > 16_000_000 {
-        return notice("payload too large");
+        return Ok(notice("payload too large"));
     }
-    let payload: serde_json::Value = serde_json::from_str(payload)
+    let raw: &serde_json::value::RawValue = serde_json::from_str(payload)
         .map_err(|e| PultError::store(format!("decode event payload (id {id}): {e}")))?;
-    match serde_json::from_value(json!({
-        "id": id.clone(),
-        "runId": run_id.clone(),
-        "seq": seq,
-        "ts": ts,
-        "kind": kind,
-        "payload": payload,
-    })) {
-        Ok(event) => Ok(event),
-        Err(err) => notice(&format!("{kind}: {err}")),
+    match <crate::events::EventKind as serde::Deserialize>::deserialize(
+        serde::de::value::MapAccessDeserializer::new(TaggedPayload {
+            kind: Some(kind),
+            payload: Some(raw),
+        }),
+    ) {
+        Ok(kind) => Ok(Event {
+            id,
+            run_id,
+            seq,
+            ts,
+            kind,
+        }),
+        Err(err) => Ok(notice(&format!("{kind}: {err}"))),
+    }
+}
+
+/// The `{ kind, payload }` map the internally tagged `EventKind` expects, with
+/// the payload borrowed from SQLite's text instead of parsed into a `Value`.
+struct TaggedPayload<'a> {
+    kind: Option<&'a str>,
+    payload: Option<&'a serde_json::value::RawValue>,
+}
+
+impl<'de> serde::de::MapAccess<'de> for TaggedPayload<'de> {
+    type Error = serde_json::Error;
+
+    fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+    where
+        K: serde::de::DeserializeSeed<'de>,
+    {
+        let key = if self.kind.is_some() {
+            "kind"
+        } else if self.payload.is_some() {
+            "payload"
+        } else {
+            return Ok(None);
+        };
+        seed.deserialize(serde::de::value::StrDeserializer::<serde_json::Error>::new(
+            key,
+        ))
+        .map(Some)
+    }
+
+    fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::DeserializeSeed<'de>,
+    {
+        if let Some(kind) = self.kind.take() {
+            seed.deserialize(serde::de::value::StrDeserializer::<serde_json::Error>::new(
+                kind,
+            ))
+        } else if let Some(payload) = self.payload.take() {
+            seed.deserialize(&mut serde_json::Deserializer::from_str(payload.get()))
+        } else {
+            Err(serde::de::Error::custom(
+                "tagged event payload has no remaining field",
+            ))
+        }
     }
 }

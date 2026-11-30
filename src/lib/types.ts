@@ -88,6 +88,12 @@ export interface ImageInput {
   name?: string | null;
 }
 
+/** A user-message image: inline bytes, or a history file read on demand. */
+export interface TranscriptImage extends ImageInput {
+  /** File-backed history image; `data` stays empty until loaded. */
+  attachmentId?: string | null;
+}
+
 export interface SessionMode {
   id: string;
   name: string;
@@ -325,7 +331,7 @@ export interface EventMeta {
 }
 
 export type EventPayloadUnion =
-  | { kind: "user_message"; payload: { text: string; images: ImageInput[] } }
+  | { kind: "user_message"; payload: { text: string; images: TranscriptImage[] } }
   | { kind: "agent_message_delta"; payload: { delta: string } }
   /** `startedAt` is set on a coalesced block (threads_get merges deltas). */
   | { kind: "agent_thought_delta"; payload: { delta: string; startedAt?: number } }

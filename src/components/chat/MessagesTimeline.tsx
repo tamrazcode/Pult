@@ -48,11 +48,17 @@ import { SubagentCard } from "./SubagentCard";
 import { SubagentGroupCard } from "./SubagentGroupCard";
 import { NativeSubagentCard } from "./NativeSubagentCard";
 import {
+  loadHistoryImageBytes,
+  useUserImageSources,
+  userImageSource,
+  type LoadedImage,
+} from "./userImageSources";
+import {
   collectNativeSubagents,
   isNativeSubagentItem,
   nativeSubagentInfo,
 } from "../../lib/nativeSubagents";
-import type { DelegatedTask, ImageInput } from "../../lib/types";
+import type { DelegatedTask, ImageInput, TranscriptImage } from "../../lib/types";
 import { useThreadsStore } from "../../stores/threads";
 import { useSettingsStore } from "../../stores/settings";
 import { useDraftsStore } from "../../stores/drafts";
@@ -1487,7 +1493,8 @@ function escapeRegExp(value: string): string {
 /** Image tokens (`name 12 KB`) stay links in the sent bubble. */
 function renderUserText(
   text: string,
-  images: { data: string; mimeType: string; name?: string | null }[],
+  images: TranscriptImage[],
+  sources: Record<string, LoadedImage>,
 ): ReactNode {
   const imageTokens = images
     .filter((image) => image.name)
@@ -1510,19 +1517,14 @@ function renderUserText(
       new RegExp(`^${escapeRegExp(token.name)} \\d`).test(part),
     );
     if (image) {
+      const source = userImageSource(image.image, sources);
+      if (!source?.src) return part;
       return (
         <button
           key={`${part}-${index}`}
           type="button"
           className="inline cursor-pointer text-accent underline decoration-accent/40 underline-offset-2 transition hover:decoration-accent"
-          onClick={() =>
-            useUiStore
-              .getState()
-              .openImagePreview(
-                `data:${image.image.mimeType};base64,${image.image.data}`,
-                image.name,
-              )
-          }
+          onClick={() => useUiStore.getState().openImagePreview(source.src!, image.name)}
         >
           {part}
         </button>
@@ -1553,7 +1555,7 @@ function UserRow({
   clampMaxPx,
 }: {
   text: string;
-  images: { data: string; mimeType: string; name?: string | null }[];
+  images: TranscriptImage[];
   ts?: number;
   clampMaxPx: number;
 }) {
@@ -1563,6 +1565,7 @@ function UserRow({
   const textBodyRef = useRef<HTMLDivElement>(null);
   const [expanded, setExpanded] = useState(false);
   const [overflowing, setOverflowing] = useState(false);
+  const { sources, hostRef } = useUserImageSources(images);
 
   useLayoutEffect(() => {
     const el = textBodyRef.current;
@@ -1591,29 +1594,39 @@ function UserRow({
   const clamped = overflowing && !expanded;
 
   return (
-    <div className="group flex justify-end">
+    <div ref={hostRef} className="group flex justify-end">
       <div className="flex max-w-[75%] flex-col items-end gap-2">
         {images.length > 0 && (
           <div className="flex flex-wrap justify-end gap-2">
-            {images.map((img, i) => (
-              <button
-                key={i}
-                type="button"
-                aria-label={t("chat.openImage")}
-                onClick={() =>
-                  useUiStore
-                    .getState()
-                    .openImagePreview(`data:${img.mimeType};base64,${img.data}`, t("chat.attached"))
-                }
-                className="cursor-zoom-in"
-              >
-                <img
-                  src={`data:${img.mimeType};base64,${img.data}`}
-                  alt={t("chat.attached")}
-                  className="max-h-40 rounded-(--radius-md) border border-border-subtle"
-                />
-              </button>
-            ))}
+            {images.map((img, i) => {
+              const source = userImageSource(img, sources);
+              if (source?.failed) {
+                return (
+                  <span key={i} className="text-sm text-text-tertiary">
+                    {t("chat.imageUnavailable", { name: img.name ?? t("chat.attached") })}
+                  </span>
+                );
+              }
+              // Pending history loads render nothing; inline data is immediate.
+              if (!source?.src) return null;
+              return (
+                <button
+                  key={i}
+                  type="button"
+                  aria-label={t("chat.openImage")}
+                  onClick={() =>
+                    useUiStore.getState().openImagePreview(source.src!, t("chat.attached"))
+                  }
+                  className="cursor-zoom-in"
+                >
+                  <img
+                    src={source.src}
+                    alt={t("chat.attached")}
+                    className="max-h-40 rounded-(--radius-md) border border-border-subtle"
+                  />
+                </button>
+              );
+            })}
           </div>
         )}
         {text && (
@@ -1629,7 +1642,7 @@ function UserRow({
                 clamped ? "user-message-fade-mask overflow-hidden pb-7" : ""
               }`}
             >
-              {renderUserText(text, images)}
+              {renderUserText(text, images, sources)}
             </div>
             {overflowing && (
               <div
@@ -2000,19 +2013,43 @@ function CrashBanner({
 }
 
 /** Re-sends the failed turn's user text on the thread's selected instance. */
-function retryLastMessage(
+async function retryLastMessage(
   threadId: string,
   runId: string | undefined,
   text: string,
-  images: ImageInput[],
-): void {
+  images: TranscriptImage[],
+): Promise<void> {
   // Retry the same turn: the run's own agent first, the user's images kept.
   const run = runId
     ? useRunsStore.getState().runsByThread[threadId]?.find((candidate) => candidate.id === runId)
     : undefined;
   const instanceId = run?.instanceId ?? useUiStore.getState().selectedInstanceId;
   if (!instanceId) return;
-  runsDispatch(threadId, text, instanceId, images).catch((err) =>
+  let payload: ImageInput[];
+  try {
+    // History files are read here; the prompt always gets plain inline bytes.
+    payload = await Promise.all(
+      images.map(async (image) => {
+        const data =
+          image.data || !image.attachmentId
+            ? image.data
+            : await loadHistoryImageBytes(image.attachmentId);
+        // A cleared legacy payload or an empty file read must not reach dispatch.
+        if (!data) {
+          throw new Error(
+            translate("chat.imageUnavailable", {
+              name: image.name ?? translate("chat.attached"),
+            }),
+          );
+        }
+        return { data, mimeType: image.mimeType, name: image.name };
+      }),
+    );
+  } catch (err) {
+    useUiStore.getState().setGlobalError({ kind: "protocol", message: localizeIpcError(err) });
+    return;
+  }
+  runsDispatch(threadId, text, instanceId, payload).catch((err) =>
     useUiStore.getState().setGlobalError({ kind: "protocol", message: localizeIpcError(err) }),
   );
 }

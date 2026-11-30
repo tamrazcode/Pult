@@ -123,6 +123,10 @@ impl Store {
                     params![thread_id, stopped_at_ms],
                 )
                 .map_err(|e| sql("finish_run_with_terminal_event settle thread", e))?;
+                // Fold the finished run's adjacent text deltas in the same
+                // transaction as the terminal row, so readers never see a
+                // half-compacted transcript.
+                super::compaction::compact_run_deltas(conn, run_id)?;
                 Ok(event)
             })();
             match write {

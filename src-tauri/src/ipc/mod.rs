@@ -2,6 +2,7 @@
 //! specta-generated bindings replace the hand-typed invoke wrappers once the
 //! rc.29 API is verified against docs (DEVLOG M0.1 decision #2).
 
+use std::io::Read;
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -10,6 +11,8 @@ use crate::events::Event;
 use crate::runtime::{AgentRuntime, InstanceInfo, SendOutcome};
 use crate::store::records::{ImageInput, ProjectRecord, QueueItem, RunRecord, ThreadRecord};
 use crate::PultError;
+
+mod history_payloads;
 
 /// `threads.get` payload: thread + its runs + full event transcript + the
 /// message queue still waiting to auto-dispatch.
@@ -358,46 +361,57 @@ fn cap_ui_event_payloads(events: &mut [crate::events::Event]) {
     // serialized history fits.
     const TOTAL_BUDGET: usize = 16_000_000;
     const TRIM_BYTES: usize = 4_096;
+    let mut sizes: Vec<usize> = Vec::with_capacity(events.len());
     for event in events.iter_mut() {
         cap_event_payloads(event, MAX_BYTES);
+        sizes.push(history_payloads::json_len(event));
     }
-    let mut sizes: Vec<usize> = events
-        .iter()
-        .map(|event| {
-            serde_json::to_string(event)
-                .map(|text| text.len())
-                .unwrap_or(0)
-        })
-        .collect();
     let mut total: usize = sizes.iter().sum();
     if total > TOTAL_BUDGET {
         for (index, event) in events.iter_mut().enumerate() {
             if total <= TOTAL_BUDGET {
                 break;
             }
-            cap_event_payloads(event, TRIM_BYTES);
-            let after = serde_json::to_string(event)
-                .map(|text| text.len())
-                .unwrap_or(0);
+            // Unchanged events keep their measured size: no second encode pass.
+            if !cap_event_payloads(event, TRIM_BYTES) {
+                continue;
+            }
+            let after = history_payloads::json_len(event);
             total = total.saturating_sub(sizes[index].saturating_sub(after));
             sizes[index] = after;
         }
     }
 }
 
-fn cap_event_payloads(event: &mut crate::events::Event, max: usize) {
-    fn cap_value(slot: &mut Option<serde_json::Value>, max: usize) {
-        let Some(value) = slot else { return };
-        let Ok(text) = serde_json::to_string(value) else {
-            return;
+/// Legacy rows keep inline base64 after they were written. Cache the large
+/// valid ones under the content-addressed attachment store before the payload
+/// cap runs; a failed cache keeps the inline bytes for the cap to trim.
+fn materialize_legacy_images(events: &mut [Event]) {
+    let home = crate::pult_home();
+    for event in events {
+        let crate::events::EventKind::UserMessage { images, .. } = &mut event.kind else {
+            continue;
         };
-        if text.len() > max {
-            *slot = Some(serde_json::json!({
-                "truncated": true,
-                "bytes": text.len(),
-                "note": "large historical payload omitted",
-            }));
+        for image in images {
+            crate::history_images::materialize_inline(&home, image);
         }
+    }
+}
+
+/// Returns whether any payload was replaced.
+fn cap_event_payloads(event: &mut crate::events::Event, max: usize) -> bool {
+    fn cap_value(slot: &mut Option<serde_json::Value>, max: usize) -> bool {
+        let Some(value) = slot else { return false };
+        let bytes = history_payloads::json_len(value);
+        if bytes <= max {
+            return false;
+        }
+        *slot = Some(serde_json::json!({
+            "truncated": true,
+            "bytes": bytes,
+            "note": "large historical payload omitted",
+        }));
+        true
     }
     match &mut event.kind {
         crate::events::EventKind::ToolCall { raw_input, .. } => cap_value(raw_input, max),
@@ -406,26 +420,44 @@ fn cap_event_payloads(event: &mut crate::events::Event, max: usize) {
             raw_output,
             ..
         } => {
-            cap_value(content, max);
-            cap_value(raw_output, max);
+            let content_capped = cap_value(content, max);
+            let output_capped = cap_value(raw_output, max);
+            content_capped || output_capped
         }
         crate::events::EventKind::AgentMessageDelta { delta } => {
-            if delta.len() > max {
-                *delta = "\n\n_(large generated payload omitted)_\n\n".to_string();
+            if delta.len() <= max {
+                return false;
             }
+            *delta = "\n\n_(large generated payload omitted)_\n\n".to_string();
+            true
         }
         crate::events::EventKind::AgentThoughtDelta { delta, .. } => {
-            if delta.len() > max {
-                *delta = "_(large thought payload omitted)_".to_string();
+            if delta.len() <= max {
+                return false;
             }
+            *delta = "_(large thought payload omitted)_".to_string();
+            true
         }
         crate::events::EventKind::UserMessage { images, .. } => {
-            images.retain(|image| image.data.len() <= max);
+            // Keep the image object: file-backed rows lose nothing, and a
+            // legacy image that could not be cached keeps its metadata so the
+            // UI can show an unavailable placeholder.
+            let mut changed = false;
+            for image in images {
+                if image.data.len() > max {
+                    // Drop the buffer rather than clear() it: the allocation
+                    // must be gone before the response is serialized.
+                    image.data = String::new();
+                    changed = true;
+                }
+            }
+            changed
         }
         crate::events::EventKind::FileChanged { diff, .. } if diff.len() > max => {
             *diff = "_(diff too large to display)_".to_string();
+            true
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -444,6 +476,10 @@ pub async fn threads_get(
         let desired_config = runtime.desired_config(&thread_id);
         let runs = runtime.store().list_runs(&thread_id)?;
         let mut events = runtime.store().load_thread_events(&thread_id)?;
+        // The DB connection is released now. Legacy rows may still carry
+        // multi-MB inline images: cache the large valid ones and hand the UI a
+        // reference. SQLite is never rewritten, so a restart sees them again.
+        materialize_legacy_images(&mut events);
         // Most of a long thread's events are text deltas the reducer glues into
         // one block per run. Merge them before the payload cap, so the budget is
         // spent on tool output the reader can actually see instead of on glue.
@@ -2672,7 +2708,48 @@ fn read_picked_attachment(path: &std::path::Path) -> PickedAttachment {
         _ => None,
     };
     if let Some(mime) = image_mime {
-        let bytes = std::fs::read(path).unwrap_or_default();
+        // Metadata size is the file's word, not its contents: reject an
+        // already-known oversized file before opening it, then still bound the
+        // read so a growing file cannot exceed the limit.
+        if size > crate::history_images::MAX_IMAGE_BYTES {
+            return PickedAttachment {
+                name,
+                size,
+                mime_type: mime.to_string(),
+                text: None,
+                data: None,
+                truncated: false,
+                error: Some("image is larger than 10 MB".to_string()),
+            };
+        }
+        let mut bytes = Vec::new();
+        let read = std::fs::File::open(path).and_then(|file| {
+            file.take(crate::history_images::MAX_IMAGE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map(|_| ())
+        });
+        if let Err(error) = read {
+            return PickedAttachment {
+                name,
+                size,
+                mime_type: mime.to_string(),
+                text: None,
+                data: None,
+                truncated: false,
+                error: Some(format!("image read failed: {error}")),
+            };
+        }
+        if bytes.len() as u64 > crate::history_images::MAX_IMAGE_BYTES {
+            return PickedAttachment {
+                name,
+                size,
+                mime_type: mime.to_string(),
+                text: None,
+                data: None,
+                truncated: false,
+                error: Some("image is larger than 10 MB".to_string()),
+            };
+        }
         if !image_magic_ok(&ext, &bytes) {
             return PickedAttachment {
                 name,
@@ -2750,6 +2827,14 @@ pub async fn read_image_data_url(
     tokio::task::spawn_blocking(move || image_data_url(&roots, &path))
         .await
         .map_err(|e| PultError::internal(format!("image read task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn read_history_image(attachment_id: String) -> Result<String, PultError> {
+    run_blocking("read_history_image", move || {
+        crate::history_images::read_image(&crate::pult_home(), &attachment_id)
+    })
+    .await
 }
 
 /// Resolved per call from one thread row, not by scanning every thread and

@@ -436,6 +436,67 @@ fn generic_settings_reject_internal_keys() {
 }
 
 #[test]
+fn history_size_count_matches_json_for_escaped_and_unicode_fields() {
+    let payload = serde_json::json!({
+        "escaped": "quote \" newline \n null \0",
+        "unicode": ["тест", "🧪"],
+        "nested": { "number": -1.25, "flag": true }
+    });
+    assert_eq!(
+        super::history_payloads::json_len(&payload),
+        serde_json::to_vec(&payload).unwrap().len()
+    );
+}
+
+#[test]
+fn history_images_round_trip_as_references_and_reuse_legacy_bytes() {
+    use crate::history_images::{materialize_inline, read_image, store_images};
+    use crate::store::records::{ImageInput, TranscriptImage};
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let home = TempRepo(std::env::temp_dir().join(format!(
+        "pult-history-images-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )));
+    let data = STANDARD.encode(vec![42; 4_096]);
+    let input = ImageInput {
+        data: data.clone(),
+        mime_type: "image/png".to_string(),
+        name: Some("shot.png".to_string()),
+    };
+    let images = store_images(&home.0, std::slice::from_ref(&input)).unwrap();
+    let id = images[0].attachment_id.as_deref().unwrap();
+    assert!(images[0].data.is_empty());
+    assert_eq!(read_image(&home.0, id).unwrap(), data);
+    assert!(read_image(&home.0, "../invalid").is_err());
+
+    let encoded = serde_json::to_string(&EventKind::UserMessage {
+        text: "see attached".into(),
+        images: images.clone(),
+    })
+    .unwrap();
+    assert!(!encoded.contains(&data));
+    assert!(encoded.contains(id));
+
+    let mut legacy: TranscriptImage = serde_json::from_value(serde_json::json!({
+        "data": data,
+        "mimeType": "image/png",
+        "name": "shot.png"
+    }))
+    .unwrap();
+    assert!(legacy.attachment_id.is_none());
+    assert!(materialize_inline(&home.0, &mut legacy));
+    assert_eq!(legacy, images[0]);
+    assert_eq!(
+        std::fs::read_dir(home.0.join("attachments"))
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn picked_attachments_read_text_and_images_and_reject_binaries() {
     let dir = std::env::temp_dir().join(format!(
         "pult-picked-{}-{}",
@@ -472,7 +533,7 @@ fn picked_attachments_read_text_and_images_and_reject_binaries() {
     let binary = super::read_picked_attachment(&binary_path);
     assert!(binary.error.is_some(), "NUL bytes are not text");
 
-    // No size cap on images: a 1.6 MB PNG still becomes an attachment.
+    // A PNG below the 10 MB limit still becomes an attachment.
     let large_path = dir.join("large.png");
     let mut large = vec![137u8, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13];
     large.resize(1_600_000, 0);
@@ -480,8 +541,21 @@ fn picked_attachments_read_text_and_images_and_reject_binaries() {
     let large_image = super::read_picked_attachment(&large_path);
     assert!(
         large_image.data.is_some(),
-        "images have no app-side size cap: {:?}",
+        "an image below the limit must be accepted: {:?}",
         large_image.error
+    );
+
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&large_path)
+        .unwrap()
+        .set_len(10_000_001)
+        .unwrap();
+    let oversized = super::read_picked_attachment(&large_path);
+    assert!(oversized.data.is_none());
+    assert!(
+        oversized.error.is_some(),
+        "an oversized image must be rejected"
     );
 
     let missing = super::read_picked_attachment(&dir.join("missing.txt"));

@@ -54,8 +54,9 @@ pub struct CommandInfo {
 pub enum EventKind {
     UserMessage {
         text: String,
-        /// Attached images (base64 data, mimeType) — composer chips.
-        images: Vec<crate::store::records::ImageInput>,
+        /// Attached images: a small attachment reference, or inline base64 on
+        /// legacy rows.
+        images: Vec<crate::store::records::TranscriptImage>,
     },
     AgentMessageDelta {
         delta: String,
@@ -302,7 +303,7 @@ pub fn coalesce_delta_events(events: &mut Vec<Event>, skip_run: Option<&str>) ->
 
 /// Folds `next` into `prev` when both are the same kind of text delta of one
 /// run and directly adjacent. Returns false when the pair is not mergeable.
-fn merge_delta_into(prev: &mut Event, next: &Event) -> bool {
+pub(crate) fn merge_delta_into(prev: &mut Event, next: &Event) -> bool {
     if prev.run_id != next.run_id || prev.seq.checked_add(1) != Some(next.seq) {
         return false;
     }

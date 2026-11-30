@@ -11,6 +11,7 @@ import type {
   SessionConfigOption,
   SessionConfigSelectGroup,
   SessionConfigSelectOption,
+  TranscriptImage,
 } from "../lib/types";
 import { useThreadsStore } from "./threads";
 
@@ -35,7 +36,7 @@ export interface ElicitationSurface {
 export interface UserChatItem {
   type: "user";
   text: string;
-  images: ImageInput[];
+  images: TranscriptImage[];
   /** Event timestamp (ms) for the hover timestamp. */
   ts?: number;
 }
@@ -143,6 +144,11 @@ export interface RunView {
   /** Stored for later milestones; rendered per-thread, not per-run. */
   modeId?: string;
   usage?: UsageDetail;
+  /**
+   * Terminal seq of a compacted snapshot replayed into `items`; message and
+   * thought deltas up to this seq are already folded in and must be ignored.
+   */
+  hydratedThroughSeq?: number;
 }
 
 export function emptyRunView(streaming = false): RunView {
@@ -153,6 +159,36 @@ export function emptyRunView(streaming = false): RunView {
 
 function defined<T>(value: T | null | undefined): T | undefined {
   return value === null || value === undefined ? undefined : value;
+}
+
+/** A delta already folded into a compacted snapshot replay. */
+function isCoveredDelta(view: RunView, event: AppEvent): boolean {
+  return (
+    view.hydratedThroughSeq !== undefined &&
+    (event.kind === "agent_message_delta" || event.kind === "agent_thought_delta") &&
+    event.seq <= view.hydratedThroughSeq
+  );
+}
+
+/**
+ * Terminal seq when a persisted transcript was compacted: deltas keep only
+ * their last seq, so a hole right before a message/thought delta means earlier
+ * events were dropped. Only a replay ending in run_finished is authoritative.
+ */
+function compactedTerminalSeq(events: AppEvent[]): number | undefined {
+  let previous = -1;
+  let compacted = false;
+  for (const event of events) {
+    if (
+      (event.kind === "agent_message_delta" || event.kind === "agent_thought_delta") &&
+      event.seq > previous + 1
+    ) {
+      compacted = true;
+    }
+    previous = event.seq;
+  }
+  const last = events[events.length - 1];
+  return compacted && last?.kind === "run_finished" ? last.seq : undefined;
 }
 
 /** Streams only ever carry the trailing text item: close any other open one. */
@@ -724,8 +760,27 @@ export const useRunsStore = create<RunsState>((set, get) => ({
         let view =
           viewsByRun[run.id] ?? emptyRunView(run.status === "running" || run.status === "queued");
         const applied = new Set(appliedEvents[run.id] ?? []);
+        // A compacted snapshot supersedes the live prefix: replay this run from
+        // scratch so a partially delivered stream cannot duplicate its text.
+        // An older response never replaces a newer replay.
+        const compactedThrough = compactedTerminalSeq(runEvents);
+        if (
+          compactedThrough !== undefined &&
+          (view.hydratedThroughSeq === undefined || compactedThrough > view.hydratedThroughSeq)
+        ) {
+          view = emptyRunView(false);
+          for (const e of runEvents) {
+            view = applyRunEvent(view, e);
+            applied.add(e.id);
+          }
+          view = { ...view, hydratedThroughSeq: compactedThrough };
+        }
         for (const e of runEvents) {
           if (applied.has(e.id)) continue;
+          if (isCoveredDelta(view, e)) {
+            applied.add(e.id);
+            continue;
+          }
           view = applyRunEvent(view, e);
           applied.add(e.id);
         }
@@ -892,6 +947,10 @@ export const useRunsStore = create<RunsState>((set, get) => ({
         const seen: Set<string> | undefined = applied ?? s.appliedEvents[runId];
         if (seen?.has(event.id)) continue;
         applied ??= new Set(seen ?? []);
+        if (isCoveredDelta(view, event)) {
+          applied.add(event.id);
+          continue;
+        }
         view = applyRunEvent(view, event);
         applied.add(event.id);
         viewChanged = true;

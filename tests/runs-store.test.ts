@@ -93,6 +93,42 @@ describe("runs store", () => {
     expect(useRunsStore.getState().viewsByRun["r1"].items).toHaveLength(1);
   });
 
+  it("reconciles compacted history with a partially delivered live run", () => {
+    const delta = (seq: number, text: string): AppEvent => ({
+      id: `r1-${seq}`,
+      runId: "r1",
+      seq,
+      ts: seq,
+      kind: "agent_message_delta",
+      payload: { delta: text },
+    });
+    const prefix = delta(0, "one ");
+    const later = delta(1, "two ");
+    const terminal: AppEvent = {
+      id: "r1-3",
+      runId: "r1",
+      seq: 3,
+      ts: 3,
+      kind: "run_finished",
+      payload: { stopReason: "end_turn" },
+    };
+    const store = useRunsStore.getState();
+    store.registerRun(run("r1", "th", "running"));
+    store.receiveRunEvent("r1", prefix);
+    store.hydrateThread(
+      "th",
+      [run("r1", "th", "finished")],
+      [delta(2, "one two three"), terminal],
+      [],
+    );
+    store.receiveRunEvent("r1", later);
+    store.hydrateThread("th", [run("r1", "th", "running")], [prefix, later], [], "r1");
+
+    expect(useRunsStore.getState().viewsByRun.r1.items).toMatchObject([
+      { type: "assistant", text: "one two three", streaming: false },
+    ]);
+  });
+
   it("stores the latest config options in the run view", () => {
     useRunsStore.getState().hydrateThread(
       "th",

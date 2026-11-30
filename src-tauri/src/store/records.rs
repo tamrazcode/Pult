@@ -99,6 +99,23 @@ pub struct ImageInput {
     pub name: Option<String>,
 }
 
+/// An image in a stored user message. New rows keep the bytes once under
+/// `<home>/attachments` and carry only the reference; legacy rows still carry
+/// inline base64 in `data` (empty for file-backed images).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptImage {
+    /// Base64 payload of a legacy inline row; empty for file-backed images.
+    #[serde(default)]
+    pub data: String,
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `history-<sha256>` reference into `<home>/attachments`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_id: Option<String>,
+}
+
 /// A queued message waiting for the thread's active run to finish.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]

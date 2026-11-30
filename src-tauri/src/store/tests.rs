@@ -1706,6 +1706,97 @@ fn steered_message_and_queue_delete_commit_together() {
     assert_eq!(raw_q2, 1, "a failed commit must roll the delete back");
 }
 
+#[test]
+fn terminal_commit_compacts_adjacent_deltas_and_keeps_barriers() {
+    let store = Store::open_in_memory().unwrap();
+    setup_run(&store, "r-1");
+    let delta = |seq, text: &str| {
+        event(
+            "r-1",
+            seq,
+            EventKind::AgentMessageDelta { delta: text.into() },
+        )
+    };
+    let first = delta(0, "one ");
+    let last = delta(1, "two");
+    let barrier = event(
+        "r-1",
+        2,
+        EventKind::Notice {
+            level: "info".into(),
+            message: "separator".into(),
+        },
+    );
+    let separate = delta(3, "three");
+    store
+        .append_events_batch(&[first, last.clone(), barrier.clone(), separate.clone()])
+        .unwrap();
+    let terminal = store
+        .finish_run_with_terminal_event(
+            "r-1",
+            "t-1",
+            5_000,
+            "finished",
+            "end_turn",
+            None,
+            EventKind::RunFinished {
+                stop_reason: "end_turn".into(),
+                error: None,
+            },
+        )
+        .unwrap();
+
+    let mut merged = last;
+    merged.kind = EventKind::AgentMessageDelta {
+        delta: "one two".into(),
+    };
+    assert_eq!(terminal.seq, 4);
+    assert_eq!(
+        store.load_events("r-1").unwrap(),
+        vec![merged, barrier, separate, terminal]
+    );
+}
+
+#[test]
+fn terminal_compaction_reduces_a_large_stream_without_losing_text() {
+    let store = Store::open_in_memory().unwrap();
+    setup_run(&store, "r-1");
+    let chunk = "строка \n".repeat(4);
+    let deltas = (0..4096)
+        .map(|seq| {
+            event(
+                "r-1",
+                seq,
+                EventKind::AgentMessageDelta {
+                    delta: chunk.clone(),
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    store.append_events_batch(&deltas).unwrap();
+    store
+        .finish_run_with_terminal_event(
+            "r-1",
+            "t-1",
+            5_000,
+            "finished",
+            "end_turn",
+            None,
+            EventKind::RunFinished {
+                stop_reason: "end_turn".into(),
+                error: None,
+            },
+        )
+        .unwrap();
+    let events = store.load_events("r-1").unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].seq, 4095);
+    assert!(matches!(
+        &events[0].kind,
+        EventKind::AgentMessageDelta { delta } if delta == &chunk.repeat(4096)
+    ));
+}
+
 /// The terminal transaction: transcript, run record and thread status either
 /// all commit or none do.
 #[test]

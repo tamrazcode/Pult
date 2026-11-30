@@ -7,6 +7,7 @@
 //! `threads` / `runs` / `events` (per-entity methods), and the `Store` handle
 //! itself plus session refs and settings here.
 
+mod compaction;
 mod custom_mcp;
 mod delegated_tasks;
 mod events;

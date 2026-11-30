@@ -3,18 +3,23 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import type * as IpcModule from "../src/lib/ipc";
 import type { AppEvent, Run } from "../src/lib/types";
 
-const { markdownRenderCounts, runsCancel, readImageDataUrl } = vi.hoisted(() => ({
-  markdownRenderCounts: new Map<string, number>(),
-  runsCancel: vi.fn(async () => undefined),
-  readImageDataUrl: vi.fn(async () => ""),
-}));
+const { markdownRenderCounts, runsCancel, runsDispatch, readImageDataUrl, readHistoryImage } =
+  vi.hoisted(() => ({
+    markdownRenderCounts: new Map<string, number>(),
+    runsCancel: vi.fn(async () => undefined),
+    runsDispatch: vi.fn(async () => undefined),
+    readImageDataUrl: vi.fn(async () => ""),
+    readHistoryImage: vi.fn(async () => ""),
+  }));
 
 vi.mock("../src/lib/ipc", async (importOriginal) => {
   const actual = await importOriginal<typeof IpcModule>();
   return {
     ...actual,
     runsCancel,
+    runsDispatch,
     readImageDataUrl,
+    readHistoryImage,
   };
 });
 
@@ -63,7 +68,9 @@ const deltaEvent = (runId: string, seq: number, text: string): AppEvent => ({
 beforeEach(() => {
   markdownRenderCounts.clear();
   runsCancel.mockReset().mockResolvedValue(undefined);
+  runsDispatch.mockReset().mockResolvedValue(undefined);
   readImageDataUrl.mockReset().mockResolvedValue("");
+  readHistoryImage.mockReset().mockResolvedValue("");
   Element.prototype.scrollIntoView = vi.fn();
   useRunsStore.setState({
     runsByThread: {},
@@ -1606,6 +1613,42 @@ describe("MessagesTimeline", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: "Image preview" })).toBeNull();
     expect(runsCancel).not.toHaveBeenCalled();
+  });
+
+  it("loads a file-backed user image and restores its bytes when retrying the message", async () => {
+    const image = {
+      data: "",
+      mimeType: "image/png",
+      name: "shot.png",
+      attachmentId: `history-${"a".repeat(64)}`,
+    };
+    readHistoryImage.mockResolvedValue("UE5H");
+    useRunsStore.setState({
+      runsByThread: { th: [run("r1", "failed", 0)] },
+      viewsByRun: {
+        r1: {
+          items: [{ type: "user", text: "Look at this", images: [image] }],
+          streaming: false,
+          stopReason: "failed",
+          error: "temporary error",
+        },
+      },
+    });
+
+    render(<MessagesTimeline threadId="th" />);
+    await waitFor(() => {
+      expect(readHistoryImage).toHaveBeenCalledWith(image.attachmentId);
+      expect(screen.getByRole("img", { name: "Attached" })).toHaveAttribute(
+        "src",
+        "data:image/png;base64,UE5H",
+      );
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Retry last message" }));
+    await waitFor(() =>
+      expect(runsDispatch).toHaveBeenCalledWith("th", "Look at this", "mock", [
+        { data: "UE5H", mimeType: "image/png", name: "shot.png" },
+      ]),
+    );
   });
 
   it("shows 'Scroll to end' only when scrolled away from bottom, sets scrollTop to scrollHeight without smooth scroll, and keeps the button hidden", () => {

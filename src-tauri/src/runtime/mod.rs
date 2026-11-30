@@ -1607,6 +1607,17 @@ impl AgentRuntime {
                 return Ok(());
             }
         };
+        // Prepare the transcript reference before the provider accepts: a
+        // message the agent injected must always have its history row.
+        let transcript_images =
+            match crate::history_images::store_images(&crate::pult_home(), &item.images) {
+                Ok(images) => images,
+                Err(err) => {
+                    let _ = self.store.release_queue_claim(&item.id);
+                    self.emit_queue_updated(thread_id);
+                    return Err(err);
+                }
+            };
         let mut content = Vec::with_capacity(1 + item.images.len());
         content.push(crate::protocol::types::ContentBlock::text(item.text.clone()));
         for image in &item.images {
@@ -1632,7 +1643,7 @@ impl AgentRuntime {
                     &run_id,
                     EventKind::UserMessage {
                         text: item.text.clone(),
-                        images: item.images.clone(),
+                        images: transcript_images,
                     },
                 ) {
                     Ok(event) => event,
@@ -1959,12 +1970,15 @@ impl AgentRuntime {
             stop_reason: None,
             error: None,
         };
+        // The prompt keeps the composer's base64; only the transcript row
+        // references one content-addressed file per image.
+        let transcript_images = crate::history_images::store_images(&crate::pult_home(), images)?;
         let user_event = Event::new(
             run.id.clone(),
             self.store.next_seq(&run.id)?,
             EventKind::UserMessage {
                 text: text.to_string(),
-                images: images.to_vec(),
+                images: transcript_images,
             },
         );
         // Register before the DB write so a threads_get landing in between

@@ -6,6 +6,7 @@ pub mod config;
 pub mod drivers;
 pub mod events;
 pub mod git;
+pub mod history_images;
 pub mod http1;
 pub mod ipc;
 pub mod mcp;
@@ -460,6 +461,7 @@ pub fn run() {
             ipc::open_external_url,
             ipc::open_in_editor,
             ipc::read_image_data_url,
+            ipc::read_history_image,
             ipc::attachments_save_image,
             ipc::attachments_save_text,
             ipc::attachments_check_paths,

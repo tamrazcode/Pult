@@ -140,7 +140,7 @@
   - **Суть:** Нет частичного индекса для `events.kind = 'usage'`; нет индексов на `delegated_tasks(parent_run_id)`, `delegated_tasks(child_run_id)`, `threads(project_id)` и составного `threads(updated_at DESC, created_at DESC)`; `orchestrator_tasks_list` делает N+1 запросов `list_queue`.
   - **Решение:** Добавить миграцию №10 с индексами `CREATE INDEX idx_events_usage ON events(run_id, seq DESC) WHERE kind = 'usage'`, индексами на FK-колонки `delegated_tasks` / `threads` и `COUNT(*)` запросом очереди.
 
-- [ ] **P1-3. Компакция стриминговых дельт в SQLite и устранение 4-кратной сериализации в `threads_get`**
+- [x] **P1-3. Компакция стриминговых дельт в SQLite и устранение 4-кратной сериализации в `threads_get`**
   - **Где:** [src-tauri/src/store/events.rs](../src-tauri/src/store/events.rs) (`L91-106`, `L221-263`), [src-tauri/src/ipc/mod.rs](../src-tauri/src/ipc/mod.rs) (`L310-386`).
   - **Суть:** 40-мс батчи `agent_message_delta`/`agent_thought_delta` навсегда лежат в `events` десятками тысяч мелких строк; при открытии треда они 3 раза перегоняются через `serde_json::Value`/`to_string` под локом БД, а при превышении 16 МБ `images.retain(|i| i.data.len() <= 4096)` молча удаляет пользовательские картинки из истории.
   - **Решение:** Склеивать подряд идущие дельты в одно событие при завершении run (`finalize_run`); оценивать размер полей без `to_string`; хранить картинки файлами в `~/.pult/attachments/` (с лимитом 10 МБ на входе в `read_picked_attachment`) вместо гигабайтного base64 внутри `events.payload`.
