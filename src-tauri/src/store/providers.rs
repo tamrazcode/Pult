@@ -24,7 +24,7 @@ impl Store {
         &self,
         instance_id: &str,
     ) -> Result<Option<ProviderModelPrefs>, PultError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             conn.query_row(
                 "SELECT instance_id, default_model_id, disable_all,
                         disabled_models_json, model_order_json, custom_models_json, updated_at
@@ -38,7 +38,7 @@ impl Store {
     }
 
     pub fn list_provider_model_prefs(&self) -> Result<Vec<ProviderModelPrefs>, PultError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT instance_id, default_model_id, disable_all,

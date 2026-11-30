@@ -110,11 +110,15 @@ pub fn parse_usage_detail(payload_json: &str) -> Option<UsageSnapshot> {
 impl Store {
     /// Latest valid usage snapshot per run plus thread/instance groupings.
     pub fn usage_report(&self) -> Result<UsageReport, PultError> {
-        self.with_conn(|conn| {
-            let total_runs: i64 = conn
+        self.with_read_conn(|conn| {
+            // The run count and the row scan must describe one snapshot.
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| sql("usage_report begin", e))?;
+            let total_runs: i64 = tx
                 .query_row("SELECT COUNT(*) FROM runs", [], |row| row.get(0))
                 .map_err(|e| sql("usage_report count runs", e))?;
-            let mut stmt = conn
+            let mut stmt = tx
                 .prepare(
                     "SELECT e.run_id, r.thread_id, t.title, t.parent_thread_id, pt.title,
                             r.idx, r.status, r.instance_id,
@@ -192,6 +196,8 @@ impl Store {
                     },
                 );
             }
+            drop(stmt);
+            tx.commit().map_err(|e| sql("usage_report commit", e))?;
             let mut runs: Vec<RunUsageRecord> = by_run.into_values().collect();
             runs.sort_by_key(|r| std::cmp::Reverse(r.started_at));
 

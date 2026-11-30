@@ -20,6 +20,22 @@ impl EventSink for NoopSink {
     fn notify(&self, _title: &str, _body: &str) {}
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn blocking_ipc_work_allows_another_async_task_to_run() {
+    let (started, did_start) = tokio::sync::oneshot::channel();
+    let (release, wait_for_release) = std::sync::mpsc::channel();
+    let work = tokio::spawn(super::run_blocking("test worker", move || {
+        started.send(()).unwrap();
+        wait_for_release
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|error| crate::PultError::internal(error.to_string()))
+    }));
+
+    did_start.await.unwrap();
+    release.send(()).unwrap();
+    work.await.unwrap().unwrap();
+}
+
 struct TempRepo(PathBuf);
 
 impl Drop for TempRepo {

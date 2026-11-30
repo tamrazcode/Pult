@@ -107,7 +107,7 @@ impl Store {
     }
 
     pub fn get_delegated_task(&self, id: &str) -> Result<DelegatedTaskRecord, PultError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             conn.query_row(
                 &format!("SELECT {TASK_COLUMNS} FROM delegated_tasks WHERE id = ?1"),
                 [id],
@@ -126,7 +126,7 @@ impl Store {
         &self,
         parent_thread_id: &str,
     ) -> Result<Vec<DelegatedTaskRecord>, PultError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare(&format!(
                     "SELECT {TASK_COLUMNS} FROM delegated_tasks
@@ -149,7 +149,7 @@ impl Store {
         &self,
         child_run_id: &str,
     ) -> Result<Option<DelegatedTaskRecord>, PultError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             conn.query_row(
                 &format!(
                     "SELECT {TASK_COLUMNS} FROM delegated_tasks WHERE child_run_id = ?1
@@ -172,7 +172,7 @@ impl Store {
         &self,
         child_thread_id: &str,
     ) -> Result<Option<DelegatedTaskRecord>, PultError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             conn.query_row(
                 &format!(
                     "SELECT {TASK_COLUMNS} FROM delegated_tasks WHERE child_thread_id = ?1

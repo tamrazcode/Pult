@@ -18,7 +18,7 @@ impl Store {
 
     /// Plaintext for internal use only. Callers must never hand it to the UI.
     pub fn get_secret(&self, key: &str) -> Result<Option<String>, PultError> {
-        let blob = self.with_conn(|conn| get_secret_blob(conn, key))?;
+        let blob = self.with_read_conn(|conn| get_secret_blob(conn, key))?;
         blob.map(|blob| self.unseal_secret(&blob)).transpose()
     }
 

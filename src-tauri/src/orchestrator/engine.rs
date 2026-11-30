@@ -1521,7 +1521,7 @@ fn effort_config_id(options: &[SessionConfigOption]) -> &'static str {
 /// event log. Returns the text and whether older text was dropped.
 fn load_report_tail(store: &Store, run_id: &str) -> Option<(String, bool)> {
     store
-        .with_conn(|conn| {
+        .with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT payload FROM events

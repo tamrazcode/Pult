@@ -635,6 +635,94 @@ fn data_survives_reopen() {
 }
 
 #[test]
+fn disk_read_finishes_while_a_write_transaction_is_open() {
+    let directory = unique_temp_path("wal-reader");
+    let path = directory.join("store.db");
+    let store = Store::open(&path).unwrap();
+    store.create_thread(&thread("t-1", 1_000)).unwrap();
+
+    let read = std::thread::scope(|scope| {
+        store
+            .with_conn(|writer| {
+                let transaction = writer.unchecked_transaction().unwrap();
+                transaction
+                    .execute(
+                        "UPDATE threads SET title = 'uncommitted' WHERE id = 't-1'",
+                        [],
+                    )
+                    .unwrap();
+                let (send, receive) = std::sync::mpsc::channel();
+                let store = &store;
+                scope.spawn(move || {
+                    let _ = send.send(store.list_threads());
+                });
+                let result = receive.recv_timeout(std::time::Duration::from_secs(2));
+                transaction.rollback().unwrap();
+                Ok(result)
+            })
+            .unwrap()
+    });
+
+    drop(store);
+    remove_db_files(&path);
+    let _ = std::fs::remove_file(directory.join("secrets.key"));
+    let _ = std::fs::remove_dir(directory);
+    let threads = read
+        .expect("reader must finish before the writer releases its lock")
+        .unwrap();
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].title, "Thread t-1");
+}
+
+#[test]
+fn disk_readers_overlap_and_keep_their_own_snapshots() {
+    let directory = unique_temp_path("wal-snapshots");
+    let path = directory.join("store.db");
+    let store = Store::open(&path).unwrap();
+    store.set_setting("sample", &json!(1)).unwrap();
+
+    let (fresh, snapshot) = std::thread::scope(|scope| {
+        store
+            .with_read_conn(|reader| {
+                assert!(reader.is_readonly("main").unwrap());
+                let transaction = reader.unchecked_transaction().unwrap();
+                let read_snapshot = || {
+                    transaction
+                        .query_row("SELECT value FROM settings WHERE key = 'sample'", [], |row| {
+                            row.get::<_, String>(0)
+                        })
+                        .unwrap()
+                };
+                assert_eq!(read_snapshot(), "1");
+
+                let (send, receive) = std::sync::mpsc::channel();
+                let store = &store;
+                scope.spawn(move || {
+                    let result = store
+                        .set_setting("sample", &json!(2))
+                        .and_then(|()| store.get_setting("sample"));
+                    let _ = send.send(result);
+                });
+                let fresh = receive.recv_timeout(std::time::Duration::from_secs(2));
+                Ok((fresh, read_snapshot()))
+            })
+            .unwrap()
+    });
+
+    drop(store);
+    remove_db_files(&path);
+    let _ = std::fs::remove_file(directory.join("secrets.key"));
+    let _ = std::fs::remove_dir(directory);
+    assert_eq!(
+        fresh
+            .expect("writer and another reader must finish while the snapshot is open")
+            .unwrap(),
+        Some(json!(2))
+    );
+    assert_eq!(snapshot, "1");
+}
+
+#[test]
 fn reopening_runs_migrations_once() {
     let path = unique_temp_path("migrations");
 

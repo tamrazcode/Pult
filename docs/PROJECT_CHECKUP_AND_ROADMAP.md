@@ -130,7 +130,7 @@
 
 ### Фаза P1 — Масштабируемость (1 000–5 000 чатов, 500k+ событий, тяжёлые репозитории)
 
-- [ ] **P1-1. Разделить чтение и запись SQLite + убрать синхронные IPC с главного UI-потока**
+- [x] **P1-1. Разделить чтение и запись SQLite + убрать синхронные IPC с главного UI-потока**
   - **Где:** [src-tauri/src/store/mod.rs](../src-tauri/src/store/mod.rs) (`L39-98`), [src-tauri/src/ipc/mod.rs](../src-tauri/src/ipc/mod.rs) (~25 синхронных `#[tauri::command]`).
   - **Суть:** Один `std::sync::Mutex<Connection>` убивает параллельное чтение WAL (как показал бенчмарк, `usage_report` стопорит запись стриминга в 1 338 раз), а синхронные команды (`threads_list`, `diagnostics_process_tree` с `sysinfo`, `diagnostics_kill_process`, `providers_detect_installed` с копированием бинарников) блокируют главный поток окна Windows.
   - **Решение:** Оставить 1 пишущее соединение + пул из 2–4 `SQLITE_OPEN_READ_ONLY` соединений для чтений; перевести дисковые/процессные/SQLite IPC-команды на `async fn` + `tokio::task::spawn_blocking`.

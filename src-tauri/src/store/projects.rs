@@ -27,7 +27,7 @@ impl Store {
     }
 
     pub fn get_project(&self, id: &str) -> Result<ProjectRecord, PultError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             conn.query_row(
                 "SELECT id, name, root_path, color, worktree_strategy, pinned, created_at
                  FROM projects WHERE id = ?1",
@@ -42,7 +42,7 @@ impl Store {
 
     /// Pinned projects first, then by creation time (stable sidebar order).
     pub fn list_projects(&self) -> Result<Vec<ProjectRecord>, PultError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, name, root_path, color, worktree_strategy, pinned, created_at

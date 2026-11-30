@@ -42,7 +42,7 @@ impl Store {
 
     /// The thread's unclaimed queued messages, oldest first.
     pub fn list_queue(&self, thread_id: &str) -> Result<Vec<QueueItem>, PultError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, thread_id, instance_id, text, images, mode, config_options,

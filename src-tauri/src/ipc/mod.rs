@@ -36,6 +36,36 @@ pub struct ThreadDetail {
 static THREAD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PROJECT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Runs disk/SQLite/process work off the async IPC worker. A dropped blocking
+/// task becomes a typed error instead of a panic inside the command.
+async fn run_blocking<T, F>(label: &'static str, work: F) -> Result<T, PultError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, PultError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| PultError::internal(format!("{label}: {e}")))?
+}
+
+/// Serializes read-modify-write metadata mutations (store write + event
+/// emission) across concurrent IPC requests. The guard is acquired on the
+/// async lane and moved into the blocking closure, so a cancelled caller
+/// cannot release the gate while its write is still running.
+async fn run_blocking_mutation<T, F>(label: &'static str, work: F) -> Result<T, PultError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, PultError> + Send + 'static,
+{
+    static MUTATION_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let guard = MUTATION_GATE.lock().await;
+    run_blocking(label, move || {
+        let _guard = guard;
+        work()
+    })
+    .await
+}
+
 /// Creates a thread. `workspace` pins the session cwd (must exist); with
 /// `worktree` the thread instead works in a fresh `git worktree` of the
 /// repo containing `workspace` (or the global root) — §8 M4 isolation.
@@ -174,64 +204,69 @@ pub(crate) async fn create_thread_with_runtime(
 }
 
 #[tauri::command]
-pub fn projects_list(
+pub async fn projects_list(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
 ) -> Result<Vec<ProjectRecord>, PultError> {
-    runtime.store().list_projects()
+    let runtime = runtime.inner().clone();
+    run_blocking("projects_list", move || runtime.store().list_projects()).await
 }
 
 #[tauri::command]
-pub fn projects_create(
+pub async fn projects_create(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
     name: String,
     root_path: String,
     color: Option<String>,
     worktree_strategy: Option<String>,
 ) -> Result<ProjectRecord, PultError> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err(PultError::with_code(
-            "project.empty_name",
-            "project name must not be empty",
-        ));
-    }
-    let path = std::path::PathBuf::from(root_path.trim());
-    if !path.is_absolute() || !path.is_dir() {
-        return Err(PultError::with_code(
-            "workspace.missing",
-            format!("Folder not found: {}", path.display()),
-        ));
-    }
-    let canonical = path.canonicalize().map_err(|e| {
-        PultError::with_code(
-            "workspace.missing",
-            format!("Folder not found: {} ({e})", path.display()),
-        )
-    })?;
-    let canonical = crate::runtime::clean_verbatim(canonical);
-    let strategy = worktree_strategy.unwrap_or_else(|| "root".to_string());
-    if strategy != "root" && strategy != "worktree" {
-        return Err(PultError::internal(
-            "worktree strategy must be root or worktree",
-        ));
-    }
-    let seq = PROJECT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let project = ProjectRecord {
-        id: format!("proj-{}-{seq}", crate::events::now_millis()),
-        name: name.to_string(),
-        root_path: canonical.to_string_lossy().into_owned(),
-        color,
-        worktree_strategy: strategy,
-        pinned: false,
-        created_at: crate::events::now_millis(),
-    };
-    runtime.store().create_project(&project)?;
-    emit_projects(runtime.inner());
-    Ok(project)
+    let runtime = runtime.inner().clone();
+    run_blocking_mutation("projects_create", move || {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(PultError::with_code(
+                "project.empty_name",
+                "project name must not be empty",
+            ));
+        }
+        let path = std::path::PathBuf::from(root_path.trim());
+        if !path.is_absolute() || !path.is_dir() {
+            return Err(PultError::with_code(
+                "workspace.missing",
+                format!("Folder not found: {}", path.display()),
+            ));
+        }
+        let canonical = path.canonicalize().map_err(|e| {
+            PultError::with_code(
+                "workspace.missing",
+                format!("Folder not found: {} ({e})", path.display()),
+            )
+        })?;
+        let canonical = crate::runtime::clean_verbatim(canonical);
+        let strategy = worktree_strategy.unwrap_or_else(|| "root".to_string());
+        if strategy != "root" && strategy != "worktree" {
+            return Err(PultError::internal(
+                "worktree strategy must be root or worktree",
+            ));
+        }
+        let seq = PROJECT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let project = ProjectRecord {
+            id: format!("proj-{}-{seq}", crate::events::now_millis()),
+            name: name.to_string(),
+            root_path: canonical.to_string_lossy().into_owned(),
+            color,
+            worktree_strategy: strategy,
+            pinned: false,
+            created_at: crate::events::now_millis(),
+        };
+        runtime.store().create_project(&project)?;
+        emit_projects(&runtime);
+        Ok(project)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn projects_update(
+pub async fn projects_update(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
     id: String,
     name: Option<String>,
@@ -239,56 +274,64 @@ pub fn projects_update(
     worktree_strategy: Option<String>,
     pinned: Option<bool>,
 ) -> Result<ProjectRecord, PultError> {
-    if let Some(name) = name.as_deref() {
-        if name.trim().is_empty() {
-            return Err(PultError::with_code(
-                "project.empty_name",
-                "project name must not be empty",
-            ));
+    let runtime = runtime.inner().clone();
+    run_blocking_mutation("projects_update", move || {
+        if let Some(name) = name.as_deref() {
+            if name.trim().is_empty() {
+                return Err(PultError::with_code(
+                    "project.empty_name",
+                    "project name must not be empty",
+                ));
+            }
         }
-    }
-    if let Some(strategy) = worktree_strategy.as_deref() {
-        if strategy != "root" && strategy != "worktree" {
-            return Err(PultError::internal(
-                "worktree strategy must be root or worktree",
-            ));
+        if let Some(strategy) = worktree_strategy.as_deref() {
+            if strategy != "root" && strategy != "worktree" {
+                return Err(PultError::internal(
+                    "worktree strategy must be root or worktree",
+                ));
+            }
         }
-    }
-    let project = runtime.store().update_project(
-        &id,
-        name.as_deref(),
-        color.as_deref(),
-        worktree_strategy.as_deref(),
-        pinned,
-    )?;
-    emit_projects(runtime.inner());
-    Ok(project)
+        let project = runtime.store().update_project(
+            &id,
+            name.as_deref(),
+            color.as_deref(),
+            worktree_strategy.as_deref(),
+            pinned,
+        )?;
+        emit_projects(&runtime);
+        Ok(project)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn projects_delete(
+pub async fn projects_delete(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
     id: String,
 ) -> Result<(), PultError> {
-    let project = runtime.store().get_project(&id)?;
-    let affected: Vec<String> = runtime
-        .store()
-        .list_threads()?
-        .into_iter()
-        .filter(|thread| thread.project_id.as_deref() == Some(id.as_str()))
-        .map(|thread| thread.id)
-        .collect();
-    runtime.store().delete_project(&id)?;
-    runtime
-        .pool
-        .invalidate_root(&crate::runtime::clean_verbatim(std::path::PathBuf::from(
-            &project.root_path,
-        )));
-    emit_projects(runtime.inner());
-    for thread_id in affected {
-        runtime.emit_thread_updated(&thread_id);
-    }
-    Ok(())
+    let runtime = runtime.inner().clone();
+    run_blocking_mutation("projects_delete", move || {
+        let project = runtime.store().get_project(&id)?;
+        let affected: Vec<String> = runtime
+            .store()
+            .list_threads()?
+            .into_iter()
+            .filter(|thread| thread.project_id.as_deref() == Some(id.as_str()))
+            .map(|thread| thread.id)
+            .collect();
+        runtime.store().delete_project(&id)?;
+        runtime
+            .pool
+            .invalidate_root(&crate::runtime::clean_verbatim(std::path::PathBuf::from(
+                &project.root_path,
+            )));
+        emit_projects(&runtime);
+        for thread_id in affected {
+            runtime.emit_thread_updated(&thread_id);
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// One snapshot event keeps the sidebar consistent for create/update/delete.
@@ -299,10 +342,11 @@ fn emit_projects(runtime: &AgentRuntime) {
 }
 
 #[tauri::command]
-pub fn threads_list(
+pub async fn threads_list(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
 ) -> Result<Vec<ThreadRecord>, PultError> {
-    runtime.store().list_threads()
+    let runtime = runtime.inner().clone();
+    run_blocking("threads_list", move || runtime.store().list_threads()).await
 }
 
 /// Historical event payloads can carry multi-megabyte tool output. Cap what
@@ -431,36 +475,48 @@ pub async fn threads_get(
 }
 
 #[tauri::command]
-pub fn threads_rename(
+pub async fn threads_rename(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
     thread_id: String,
     title: String,
 ) -> Result<(), PultError> {
-    runtime.store().rename_thread(&thread_id, &title)?;
-    runtime.emit_thread_updated(&thread_id);
-    Ok(())
+    let runtime = runtime.inner().clone();
+    run_blocking_mutation("threads_rename", move || {
+        runtime.store().rename_thread(&thread_id, &title)?;
+        runtime.emit_thread_updated(&thread_id);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn threads_set_status(
+pub async fn threads_set_status(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
     thread_id: String,
     status: String,
 ) -> Result<(), PultError> {
-    runtime.store().set_thread_status(&thread_id, &status)?;
-    runtime.emit_thread_updated(&thread_id);
-    Ok(())
+    let runtime = runtime.inner().clone();
+    run_blocking_mutation("threads_set_status", move || {
+        runtime.store().set_thread_status(&thread_id, &status)?;
+        runtime.emit_thread_updated(&thread_id);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn threads_set_pinned(
+pub async fn threads_set_pinned(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
     thread_id: String,
     pinned: bool,
 ) -> Result<(), PultError> {
-    runtime.store().set_thread_pinned(&thread_id, pinned)?;
-    runtime.emit_thread_updated(&thread_id);
-    Ok(())
+    let runtime = runtime.inner().clone();
+    run_blocking_mutation("threads_set_pinned", move || {
+        runtime.store().set_thread_pinned(&thread_id, pinned)?;
+        runtime.emit_thread_updated(&thread_id);
+        Ok(())
+    })
+    .await
 }
 
 /// Uncommitted state of a thread's worktree (None when it has no worktree).
@@ -650,46 +706,58 @@ pub async fn runs_set_config_option(
 
 /// Removes one message from the thread's queue (composer row ✕).
 #[tauri::command]
-pub fn runs_queue_remove(
+pub async fn runs_queue_remove(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
     thread_id: String,
     queue_id: String,
 ) -> Result<(), PultError> {
-    runtime.store().remove_queue_item(&queue_id)?;
-    runtime.emit_queue_updated(&thread_id);
-    Ok(())
+    let runtime = runtime.inner().clone();
+    run_blocking_mutation("runs_queue_remove", move || {
+        runtime.store().remove_queue_item(&queue_id)?;
+        runtime.emit_queue_updated(&thread_id);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn runs_queue_update(
+pub async fn runs_queue_update(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
     thread_id: String,
     queue_id: String,
     text: String,
 ) -> Result<(), PultError> {
-    let text = text.trim().to_string();
-    if text.is_empty() {
-        return Err(PultError::with_code(
-            "queue.empty_message",
-            "queue message cannot be empty",
-        ));
-    }
-    runtime.store().update_queue_item_text(&queue_id, &text)?;
-    runtime.emit_queue_updated(&thread_id);
-    Ok(())
+    let runtime = runtime.inner().clone();
+    run_blocking_mutation("runs_queue_update", move || {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return Err(PultError::with_code(
+                "queue.empty_message",
+                "queue message cannot be empty",
+            ));
+        }
+        runtime.store().update_queue_item_text(&queue_id, &text)?;
+        runtime.emit_queue_updated(&thread_id);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn runs_queue_reorder(
+pub async fn runs_queue_reorder(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
     thread_id: String,
     queue_ids: Vec<String>,
 ) -> Result<(), PultError> {
-    runtime
-        .store()
-        .reorder_queue_items(&thread_id, &queue_ids)?;
-    runtime.emit_queue_updated(&thread_id);
-    Ok(())
+    let runtime = runtime.inner().clone();
+    run_blocking_mutation("runs_queue_reorder", move || {
+        runtime
+            .store()
+            .reorder_queue_items(&thread_id, &queue_ids)?;
+        runtime.emit_queue_updated(&thread_id);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -712,25 +780,33 @@ pub async fn runs_cancel(
 
 /// Persisted allow_always decisions, for the Settings revoke list.
 #[tauri::command]
-pub fn permissions_remembered_list(
+pub async fn permissions_remembered_list(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
-) -> Vec<crate::runtime::RememberedPermission> {
-    runtime.list_remembered_permissions()
+) -> Result<Vec<crate::runtime::RememberedPermission>, PultError> {
+    let runtime = runtime.inner().clone();
+    run_blocking("permissions_remembered_list", move || {
+        Ok(runtime.list_remembered_permissions())
+    })
+    .await
 }
 
 /// Revokes remembered permissions; omitted filters clear everything.
 #[tauri::command]
-pub fn permissions_remembered_clear(
+pub async fn permissions_remembered_clear(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
     workspace: Option<String>,
     instance_id: Option<String>,
     tool_kind: Option<String>,
 ) -> Result<(), PultError> {
-    runtime.clear_remembered_permission(
-        workspace.as_deref(),
-        instance_id.as_deref(),
-        tool_kind.as_deref(),
-    )
+    let runtime = runtime.inner().clone();
+    run_blocking("permissions_remembered_clear", move || {
+        runtime.clear_remembered_permission(
+            workspace.as_deref(),
+            instance_id.as_deref(),
+            tool_kind.as_deref(),
+        )
+    })
+    .await
 }
 
 /// config.toml read/parse failure (None when the file is healthy/missing).
@@ -801,9 +877,19 @@ pub fn providers_instances_list(
 }
 
 /// Known agent CLIs found on PATH (§4.3 providers.detectInstalled, M6).
+/// Detection can adopt the Antigravity server into Pult's folder; concurrent
+/// scans must not copy the same files into it at once.
+static PROVIDER_DETECT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[tauri::command]
-pub fn providers_detect_installed() -> Result<Vec<crate::config::DetectedAgent>, PultError> {
-    Ok(crate::config::detect_installed())
+pub async fn providers_detect_installed() -> Result<Vec<crate::config::DetectedAgent>, PultError> {
+    run_blocking("providers_detect_installed", || {
+        let _guard = PROVIDER_DETECT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(crate::config::detect_installed())
+    })
+    .await
 }
 
 /// Installs a known provider CLI into Pult's own npm prefix (fixed package
@@ -989,69 +1075,95 @@ async fn verify_provider_binary(
 
 /// Opens the provider's interactive login in a visible terminal (Claude now).
 #[tauri::command]
-pub fn providers_login(provider: String) -> Result<(), PultError> {
-    if provider != "claude" && provider != "claude-code" {
-        return Err(PultError::with_code(
-            "provider.login_unsupported",
-            format!("no interactive login helper for {provider}"),
-        ));
-    }
-    #[cfg(windows)]
-    {
-        std::process::Command::new("cmd.exe")
-            .args([
-                "/d",
-                "/s",
-                "/c",
-                "start",
-                "cmd.exe",
-                "/k",
-                "claude auth login",
-            ])
-            .spawn()
-            .map_err(|e| PultError::internal(format!("could not open Claude login: {e}")))?;
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        Err(PultError::with_code(
-            "provider.login_terminal",
-            "run `claude auth login` in a terminal",
-        ))
-    }
+pub async fn providers_login(provider: String) -> Result<(), PultError> {
+    run_blocking("providers_login", move || {
+        if provider != "claude" && provider != "claude-code" {
+            return Err(PultError::with_code(
+                "provider.login_unsupported",
+                format!("no interactive login helper for {provider}"),
+            ));
+        }
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd.exe")
+                .args([
+                    "/d",
+                    "/s",
+                    "/c",
+                    "start",
+                    "cmd.exe",
+                    "/k",
+                    "claude auth login",
+                ])
+                .spawn()
+                .map_err(|e| PultError::internal(format!("could not open Claude login: {e}")))?;
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            Err(PultError::with_code(
+                "provider.login_terminal",
+                "run `claude auth login` in a terminal",
+            ))
+        }
+    })
+    .await
 }
 
 /// Rewrites the agent matrix (settings UI): validates, persists to
 /// config.toml, and swaps the live registry.
+static PROVIDER_INSTANCES_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[tauri::command]
-pub fn providers_instances_save(
+pub async fn providers_instances_save(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
     instances: Vec<crate::config::InstanceSpec>,
 ) -> Result<(), PultError> {
-    runtime.set_instances(instances)
+    let runtime = runtime.inner().clone();
+    run_blocking("providers_instances_save", move || {
+        // Two saves read the same previous matrix and swap the live registry
+        // out of order; serialize the full read-modify-write, not all readers.
+        let _guard = PROVIDER_INSTANCES_SAVE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        runtime.set_instances(instances)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn providers_model_prefs_list(
+pub async fn providers_model_prefs_list(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
 ) -> Result<Vec<crate::store::ProviderModelPrefs>, PultError> {
-    runtime.store().list_provider_model_prefs()
+    let runtime = runtime.inner().clone();
+    run_blocking("providers_model_prefs_list", move || {
+        runtime.store().list_provider_model_prefs()
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn providers_model_prefs_get(
+pub async fn providers_model_prefs_get(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
     instance_id: String,
 ) -> Result<Option<crate::store::ProviderModelPrefs>, PultError> {
-    runtime.store().get_provider_model_prefs(&instance_id)
+    let runtime = runtime.inner().clone();
+    run_blocking("providers_model_prefs_get", move || {
+        runtime.store().get_provider_model_prefs(&instance_id)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn providers_model_prefs_set(
+pub async fn providers_model_prefs_set(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
     prefs: crate::store::ProviderModelPrefs,
 ) -> Result<(), PultError> {
-    runtime.store().set_provider_model_prefs(&prefs)
+    let runtime = runtime.inner().clone();
+    run_blocking_mutation("providers_model_prefs_set", move || {
+        runtime.store().set_provider_model_prefs(&prefs)
+    })
+    .await
 }
 
 /// Switches the active run's session mode (§5.4; the agent echoes a
@@ -1077,13 +1189,19 @@ pub fn diagnostics_frames(
 }
 
 #[tauri::command]
-pub fn diagnostics_process_tree() -> Result<Vec<crate::processes::ProcessNode>, PultError> {
-    Ok(crate::processes::process_tree())
+pub async fn diagnostics_process_tree() -> Result<Vec<crate::processes::ProcessNode>, PultError> {
+    run_blocking("diagnostics_process_tree", || {
+        Ok(crate::processes::process_tree())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn diagnostics_kill_process(pid: u32) -> Result<(), PultError> {
-    crate::processes::kill_process(pid)
+pub async fn diagnostics_kill_process(pid: u32) -> Result<(), PultError> {
+    run_blocking("diagnostics_kill_process", move || {
+        crate::processes::kill_process(pid)
+    })
+    .await
 }
 
 /// Keys the UI may touch through the generic settings bridge. Internal state
@@ -1127,23 +1245,31 @@ fn require_public_setting(key: &str) -> Result<(), PultError> {
 
 /// Reads one JSON setting (§4.5: theme, keybindings, notifications, …).
 #[tauri::command]
-pub fn settings_get(
+pub async fn settings_get(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
     key: String,
 ) -> Result<Option<serde_json::Value>, PultError> {
-    require_public_setting(&key)?;
-    runtime.store().get_setting(&key)
+    let runtime = runtime.inner().clone();
+    run_blocking("settings_get", move || {
+        require_public_setting(&key)?;
+        runtime.store().get_setting(&key)
+    })
+    .await
 }
 
 /// Writes one public JSON setting.
 #[tauri::command]
-pub fn settings_set(
+pub async fn settings_set(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
     key: String,
     value: serde_json::Value,
 ) -> Result<(), PultError> {
-    require_public_setting(&key)?;
-    runtime.store().set_setting(&key, &value)
+    let runtime = runtime.inner().clone();
+    run_blocking_mutation("settings_set", move || {
+        require_public_setting(&key)?;
+        runtime.store().set_setting(&key, &value)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1474,109 +1600,115 @@ pub fn validate_external_url(url: &str) -> Result<(), PultError> {
 
 /// Opens an http(s) link in the system browser (no in-app webview, no shell).
 #[tauri::command]
-pub fn open_external_url(url: String) -> Result<(), PultError> {
-    validate_external_url(&url)?;
-    let url = url.trim();
-    #[cfg(target_os = "windows")]
-    let mut command = {
-        // explorer.exe launches the default browser without cmd/PowerShell
-        // mangling query strings or percent escapes.
-        let mut command = std::process::Command::new("explorer.exe");
-        command.arg(url);
+pub async fn open_external_url(url: String) -> Result<(), PultError> {
+    run_blocking("open_external_url", move || {
+        validate_external_url(&url)?;
+        let url = url.trim();
+        #[cfg(target_os = "windows")]
+        let mut command = {
+            // explorer.exe launches the default browser without cmd/PowerShell
+            // mangling query strings or percent escapes.
+            let mut command = std::process::Command::new("explorer.exe");
+            command.arg(url);
+            command
+        };
+        #[cfg(target_os = "macos")]
+        let mut command = {
+            let mut command = std::process::Command::new("open");
+            command.arg(url);
+            command
+        };
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let mut command = {
+            let mut command = std::process::Command::new("xdg-open");
+            command.arg(url);
+            command
+        };
         command
-    };
-    #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut command = std::process::Command::new("open");
-        command.arg(url);
-        command
-    };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut command = {
-        let mut command = std::process::Command::new("xdg-open");
-        command.arg(url);
-        command
-    };
-    command
-        .spawn()
-        .map_err(|e| PultError::internal(format!("could not open the browser: {e}")))?;
-    Ok(())
+            .spawn()
+            .map_err(|e| PultError::internal(format!("could not open the browser: {e}")))?;
+        Ok(())
+    })
+    .await
 }
 
 /// Opens a project folder in the user's editor (Zed / VS Code / Cursor) or the
 /// OS file manager. The path is canonicalized and passed as one argv element,
 /// never through a shell. UNC paths are rejected before any SMB lookup.
 #[tauri::command]
-pub fn open_in_editor(path: String, editor: Option<String>) -> Result<(), PultError> {
-    let raw = path.trim();
-    if raw.is_empty() {
-        return Err(PultError::with_code(
-            "editor.empty_path",
-            "empty editor path",
-        ));
-    }
-    if raw.starts_with("\\\\") || raw.starts_with("//") {
-        return Err(PultError::with_code(
-            "editor.unc_blocked",
-            "UNC paths are not allowed",
-        ));
-    }
-    let target = std::path::Path::new(raw)
-        .canonicalize()
-        .map_err(|e| PultError::internal(format!("editor path not found: {e}")))?;
-    let target = crate::runtime::clean_verbatim(target);
+pub async fn open_in_editor(path: String, editor: Option<String>) -> Result<(), PultError> {
+    run_blocking("open_in_editor", move || {
+        let raw = path.trim();
+        if raw.is_empty() {
+            return Err(PultError::with_code(
+                "editor.empty_path",
+                "empty editor path",
+            ));
+        }
+        if raw.starts_with("\\\\") || raw.starts_with("//") {
+            return Err(PultError::with_code(
+                "editor.unc_blocked",
+                "UNC paths are not allowed",
+            ));
+        }
+        let target = std::path::Path::new(raw)
+            .canonicalize()
+            .map_err(|e| PultError::internal(format!("editor path not found: {e}")))?;
+        let target = crate::runtime::clean_verbatim(target);
 
-    // Allowlisted editors only; no user-provided executable names.
-    let requested = editor.as_deref().unwrap_or("").to_ascii_lowercase();
-    let editors: &[&str] = match requested.as_str() {
-        "zed" => &["zed"],
-        "vscode" => &["code", "cursor"],
-        "antigravity" => &["antigravity", "agy"],
-        "explorer" => &[],
-        _ => &["zed", "code", "cursor"],
-    };
-    for name in editors {
-        let Some(command) = crate::config::resolve_command(name) else {
-            continue;
+        // Allowlisted editors only; no user-provided executable names.
+        let requested = editor.as_deref().unwrap_or("").to_ascii_lowercase();
+        let editors: &[&str] = match requested.as_str() {
+            "zed" => &["zed"],
+            "vscode" => &["code", "cursor"],
+            "antigravity" => &["antigravity", "agy"],
+            "explorer" => &[],
+            _ => &["zed", "code", "cursor"],
         };
-        if std::process::Command::new(command)
-            .arg(&target)
-            .spawn()
-            .is_ok()
-        {
-            return Ok(());
+        for name in editors {
+            let Some(command) = crate::config::resolve_command(name) else {
+                continue;
+            };
+            if std::process::Command::new(command)
+                .arg(&target)
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
         }
-    }
 
-    #[cfg(target_os = "windows")]
-    let mut command = {
-        use std::os::windows::process::CommandExt;
-        let mut command = std::process::Command::new("explorer.exe");
-        if requested == "explorer" && target.is_file() {
-            // Explorer needs /select,"path" as one raw token; normal arg
-            // quoting puts the quote before /select.
-            command.raw_arg(format!("/select,\"{}\"", target.display()));
-        } else {
+        #[cfg(target_os = "windows")]
+        let mut command = {
+            use std::os::windows::process::CommandExt;
+            let mut command = std::process::Command::new("explorer.exe");
+            if requested == "explorer" && target.is_file() {
+                // Explorer needs /select,"path" as one raw token; normal arg
+                // quoting puts the quote before /select.
+                command.raw_arg(format!("/select,\"{}\"", target.display()));
+            } else {
+                command.arg(&target);
+            }
+            command
+        };
+        #[cfg(target_os = "macos")]
+        let mut command = {
+            let mut command = std::process::Command::new("open");
             command.arg(&target);
-        }
+            command
+        };
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let mut command = {
+            let mut command = std::process::Command::new("xdg-open");
+            command.arg(&target);
+            command
+        };
         command
-    };
-    #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut command = std::process::Command::new("open");
-        command.arg(&target);
-        command
-    };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut command = {
-        let mut command = std::process::Command::new("xdg-open");
-        command.arg(&target);
-        command
-    };
-    command
-        .spawn()
-        .map_err(|e| PultError::internal(format!("could not open the editor: {e}")))?;
-    Ok(())
+            .spawn()
+            .map_err(|e| PultError::internal(format!("could not open the editor: {e}")))?;
+        Ok(())
+    })
+    .await
 }
 
 #[derive(serde::Serialize)]
@@ -1750,12 +1882,16 @@ pub async fn workspace_tree(
 
 /// Absolute root used for threads without a project (`PULT_WORKSPACE` or `~/pult-workspace`).
 #[tauri::command]
-pub fn workspace_global_root(
+pub async fn workspace_global_root(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
 ) -> Result<String, PultError> {
-    runtime
-        .global_workspace_root()
-        .map(|root| root.to_string_lossy().into_owned())
+    let runtime = runtime.inner().clone();
+    run_blocking("workspace_global_root", move || {
+        runtime
+            .global_workspace_root()
+            .map(|root| root.to_string_lossy().into_owned())
+    })
+    .await
 }
 
 /// Reads a UTF-8 text file from the thread workspace for the Files preview.
@@ -2329,89 +2465,100 @@ fn attachment_stamp() -> u128 {
 }
 
 #[tauri::command]
-pub fn attachments_save_image(data: String, mime_type: String) -> Result<String, PultError> {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    let ext = match mime_type.as_str() {
-        "image/png" => "png",
-        "image/jpeg" | "image/jpg" => "jpg",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        _ => {
-            return Err(PultError::with_code(
-                "attachment.mime",
-                "unsupported image type",
-            ))
+pub async fn attachments_save_image(data: String, mime_type: String) -> Result<String, PultError> {
+    run_blocking("attachments_save_image", move || {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let ext = match mime_type.as_str() {
+            "image/png" => "png",
+            "image/jpeg" | "image/jpg" => "jpg",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            _ => {
+                return Err(PultError::with_code(
+                    "attachment.mime",
+                    "unsupported image type",
+                ))
+            }
+        };
+        let bytes = STANDARD
+            .decode(data.as_bytes())
+            .map_err(|e| PultError::with_code("attachment.decode", format!("{e}")))?;
+        if bytes.is_empty() {
+            return Err(PultError::with_code("attachment.size", "image is empty"));
         }
-    };
-    let bytes = STANDARD
-        .decode(data.as_bytes())
-        .map_err(|e| PultError::with_code("attachment.decode", format!("{e}")))?;
-    if bytes.is_empty() {
-        return Err(PultError::with_code("attachment.size", "image is empty"));
-    }
-    let dir = attachment_dir()?;
-    let seq = ATTACHMENT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = dir.join(format!("img-{}-{seq}.{ext}", attachment_stamp()));
-    std::fs::write(&path, bytes)
-        .map_err(|e| PultError::internal(format!("attachment write: {e}")))?;
-    Ok(path.display().to_string())
+        let dir = attachment_dir()?;
+        let seq = ATTACHMENT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = dir.join(format!("img-{}-{seq}.{ext}", attachment_stamp()));
+        std::fs::write(&path, bytes)
+            .map_err(|e| PultError::internal(format!("attachment write: {e}")))?;
+        Ok(path.display().to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn attachments_save_text(name: String, text: String) -> Result<String, PultError> {
-    if text.len() > 8_000_000 {
-        return Err(PultError::with_code(
-            "attachment.size",
-            "text attachment is larger than 8 MB",
-        ));
-    }
-    let raw = std::path::Path::new(&name)
-        .file_name()
-        .and_then(|part| part.to_str())
-        .unwrap_or("attachment.txt");
-    let safe: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let safe = if safe.trim().is_empty() {
-        "attachment.txt".to_string()
-    } else {
-        safe
-    };
-    let dir = attachment_dir()?;
-    let seq = ATTACHMENT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = dir.join(format!("{}-{seq}-{safe}", attachment_stamp()));
-    std::fs::write(&path, text)
-        .map_err(|e| PultError::internal(format!("attachment write: {e}")))?;
-    Ok(path.display().to_string())
+pub async fn attachments_save_text(name: String, text: String) -> Result<String, PultError> {
+    run_blocking("attachments_save_text", move || {
+        if text.len() > 8_000_000 {
+            return Err(PultError::with_code(
+                "attachment.size",
+                "text attachment is larger than 8 MB",
+            ));
+        }
+        let raw = std::path::Path::new(&name)
+            .file_name()
+            .and_then(|part| part.to_str())
+            .unwrap_or("attachment.txt");
+        let safe: String = raw
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let safe = if safe.trim().is_empty() {
+            "attachment.txt".to_string()
+        } else {
+            safe
+        };
+        let dir = attachment_dir()?;
+        let seq = ATTACHMENT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = dir.join(format!("{}-{seq}-{safe}", attachment_stamp()));
+        std::fs::write(&path, text)
+            .map_err(|e| PultError::internal(format!("attachment write: {e}")))?;
+        Ok(path.display().to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn attachments_check_paths(paths: Vec<String>) -> Vec<AttachmentStatus> {
-    paths
-        .into_iter()
-        .map(|path| {
-            if crate::workspace::network_path_blocked(None, std::path::Path::new(&path)) {
-                return AttachmentStatus {
+pub async fn attachments_check_paths(
+    paths: Vec<String>,
+) -> Result<Vec<AttachmentStatus>, PultError> {
+    run_blocking("attachments_check_paths", move || {
+        Ok(paths
+            .into_iter()
+            .map(|path| {
+                if crate::workspace::network_path_blocked(None, std::path::Path::new(&path)) {
+                    return AttachmentStatus {
+                        path,
+                        exists: false,
+                        size: None,
+                    };
+                }
+                let meta = std::fs::metadata(&path).ok();
+                AttachmentStatus {
                     path,
-                    exists: false,
-                    size: None,
-                };
-            }
-            let meta = std::fs::metadata(&path).ok();
-            AttachmentStatus {
-                path,
-                exists: meta.is_some(),
-                size: meta.map(|m| m.len()),
-            }
-        })
-        .collect()
+                    exists: meta.is_some(),
+                    size: meta.map(|m| m.len()),
+                }
+            })
+            .collect())
+    })
+    .await
 }
 
 /// One file the user picked or dropped into the composer. Images carry a data
@@ -2691,26 +2838,30 @@ fn image_magic_ok(ext: &str, bytes: &[u8]) -> bool {
 }
 
 #[tauri::command]
-pub fn orchestrator_tasks_list(
+pub async fn orchestrator_tasks_list(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
     thread_id: String,
 ) -> Result<Vec<serde_json::Value>, PultError> {
-    let tasks = runtime.store().list_delegated_tasks(&thread_id)?;
-    Ok(tasks
-        .into_iter()
-        .map(|task| {
-            let queued = runtime
-                .store()
-                .list_queue(&task.child_thread_id)
-                .map(|queue| queue.len())
-                .unwrap_or(0);
-            let mut value = serde_json::to_value(&task).unwrap_or(serde_json::Value::Null);
-            if let Some(object) = value.as_object_mut() {
-                object.insert("queuedCount".to_string(), serde_json::json!(queued));
-            }
-            value
-        })
-        .collect())
+    let runtime = runtime.inner().clone();
+    run_blocking("orchestrator_tasks_list", move || {
+        let tasks = runtime.store().list_delegated_tasks(&thread_id)?;
+        Ok(tasks
+            .into_iter()
+            .map(|task| {
+                let queued = runtime
+                    .store()
+                    .list_queue(&task.child_thread_id)
+                    .map(|queue| queue.len())
+                    .unwrap_or(0);
+                let mut value = serde_json::to_value(&task).unwrap_or(serde_json::Value::Null);
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("queuedCount".to_string(), serde_json::json!(queued));
+                }
+                value
+            })
+            .collect())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2772,18 +2923,26 @@ pub async fn orchestrator_steer_task(
 // ---- user MCP servers -------------------------------------------------------
 
 #[tauri::command]
-pub fn mcp_list_servers(
+pub async fn mcp_list_servers(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
 ) -> Result<Vec<crate::mcp::config::CustomMcpServerView>, PultError> {
-    crate::mcp::config::list(runtime.store())
+    let runtime = runtime.inner().clone();
+    run_blocking("mcp_list_servers", move || {
+        crate::mcp::config::list(runtime.store())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn mcp_get_server(
+pub async fn mcp_get_server(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
     id: String,
 ) -> Result<crate::mcp::config::CustomMcpServerView, PultError> {
-    crate::mcp::config::get(runtime.store(), &id)
+    let runtime = runtime.inner().clone();
+    run_blocking("mcp_get_server", move || {
+        crate::mcp::config::get(runtime.store(), &id)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2912,20 +3071,28 @@ pub async fn mcp_import_json(
 }
 
 #[tauri::command]
-pub fn mcp_export_json(
+pub async fn mcp_export_json(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
     ids: Vec<String>,
 ) -> Result<String, PultError> {
-    crate::mcp::import_export::export_json(runtime.store(), &ids)
+    let runtime = runtime.inner().clone();
+    run_blocking("mcp_export_json", move || {
+        crate::mcp::import_export::export_json(runtime.store(), &ids)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn mcp_list_bindings(
+pub async fn mcp_list_bindings(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
     scope_type: String,
     scope_id: String,
 ) -> Result<Vec<crate::store::McpBinding>, PultError> {
-    runtime.store().list_mcp_bindings(&scope_type, &scope_id)
+    let runtime = runtime.inner().clone();
+    run_blocking("mcp_list_bindings", move || {
+        runtime.store().list_mcp_bindings(&scope_type, &scope_id)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2945,18 +3112,22 @@ pub async fn mcp_set_binding(
 }
 
 #[tauri::command]
-pub fn mcp_active_for_thread(
+pub async fn mcp_active_for_thread(
     runtime: tauri::State<'_, Arc<AgentRuntime>>,
     thread_id: String,
     instance_id: String,
 ) -> Result<Vec<crate::mcp::config::CustomMcpServerView>, PultError> {
-    let store = runtime.store();
-    let thread = store.get_thread(&thread_id)?;
-    let servers = crate::mcp::resolve::resolve_for_thread(store, &thread, &instance_id)?;
-    servers
-        .iter()
-        .map(|server| crate::mcp::config::view(store, server))
-        .collect()
+    let runtime = runtime.inner().clone();
+    run_blocking("mcp_active_for_thread", move || {
+        let store = runtime.store();
+        let thread = store.get_thread(&thread_id)?;
+        let servers = crate::mcp::resolve::resolve_for_thread(store, &thread, &instance_id)?;
+        servers
+            .iter()
+            .map(|server| crate::mcp::config::view(store, server))
+            .collect()
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -3046,15 +3217,17 @@ mod security_regression_tests {
 
     #[test]
     fn open_in_editor_rejects_unc_paths_before_filesystem_lookup() {
-        let err = open_in_editor("//server/share".to_string(), None)
-            .expect_err("expected UNC forward-slash path to be rejected");
+        let err =
+            tauri::async_runtime::block_on(open_in_editor("//server/share".to_string(), None))
+                .expect_err("expected UNC forward-slash path to be rejected");
         assert!(
             err.to_string().contains("UNC paths are not allowed"),
             "got: {err}"
         );
 
-        let err_backslash = open_in_editor("\\\\server\\share".to_string(), None)
-            .expect_err("expected UNC backslash path to be rejected");
+        let err_backslash =
+            tauri::async_runtime::block_on(open_in_editor("\\\\server\\share".to_string(), None))
+                .expect_err("expected UNC backslash path to be rejected");
         assert!(
             err_backslash
                 .to_string()

@@ -16,7 +16,7 @@ const COLUMNS: &str = "id, name, enabled, transport_kind, transport_config_json,
 
 impl Store {
     pub fn list_custom_mcp_servers(&self) -> Result<Vec<CustomMcpServer>, PultError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare(&format!(
                     "SELECT {COLUMNS} FROM custom_mcp_servers ORDER BY name COLLATE NOCASE"
@@ -31,7 +31,7 @@ impl Store {
     }
 
     pub fn get_custom_mcp_server(&self, id: &str) -> Result<CustomMcpServer, PultError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             conn.query_row(
                 &format!("SELECT {COLUMNS} FROM custom_mcp_servers WHERE id = ?1"),
                 params![id],
@@ -49,7 +49,7 @@ impl Store {
         name: &str,
         except_id: Option<&str>,
     ) -> Result<bool, PultError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let found: Option<i64> = conn
                 .query_row(
                     "SELECT 1 FROM custom_mcp_servers
@@ -286,7 +286,7 @@ impl Store {
         scope_type: &str,
         scope_id: &str,
     ) -> Result<Vec<McpBinding>, PultError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT server_id, mode FROM mcp_server_bindings

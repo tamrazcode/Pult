@@ -42,7 +42,7 @@ impl Store {
 
     /// All threads, most recently active first (`updated_at` DESC).
     pub fn list_threads(&self) -> Result<Vec<ThreadRecord>, PultError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare(&format!(
                     "SELECT {THREAD_COLUMNS} FROM threads ORDER BY updated_at DESC, created_at DESC"
@@ -61,7 +61,7 @@ impl Store {
 
     /// One thread; missing ids are an error.
     pub fn get_thread(&self, id: &str) -> Result<ThreadRecord, PultError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             conn.query_row(
                 &format!("SELECT {THREAD_COLUMNS} FROM threads WHERE id = ?1"),
                 [id],

@@ -89,7 +89,7 @@ impl Store {
 
     /// Every event of a thread across its runs, ordered by run `idx` then `seq`.
     pub fn load_thread_events(&self, thread_id: &str) -> Result<Vec<Event>, PultError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT e.id, e.run_id, e.seq, e.ts, e.kind, e.payload
@@ -121,7 +121,7 @@ impl Store {
 
     /// Every event of one run, ordered by `seq`.
     pub fn load_events(&self, run_id: &str) -> Result<Vec<Event>, PultError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, run_id, seq, ts, kind, payload FROM events
@@ -139,7 +139,7 @@ impl Store {
     /// event across the thread's runs, ordered by run `idx` then `seq`.
     /// Unknown threads export as an empty string.
     pub fn export_thread_jsonl(&self, thread_id: &str) -> Result<String, PultError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT e.id, e.run_id, e.seq, e.ts, e.kind, e.payload

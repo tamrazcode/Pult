@@ -342,6 +342,10 @@ pub struct AgentRuntime {
     store: Arc<Store>,
     sink: Arc<dyn EventSink>,
     inner: Mutex<Inner>,
+    /// Serializes read→transform→write of the whole remembered-permissions
+    /// JSON map: both mutations replace the map, so overlapping calls could
+    /// resurrect a just-revoked grant. Never held across `inner`.
+    remembered_permissions_lock: std::sync::Mutex<()>,
     /// Warm processes/sessions parked after a successful turn.
     pub pool: crate::runtime::pool::IdlePool,
     /// App-owned orchestration tools and task log.
@@ -696,6 +700,7 @@ impl AgentRuntime {
                 instances,
                 config_error,
             }),
+            remembered_permissions_lock: std::sync::Mutex::new(()),
             pool: crate::runtime::pool::IdlePool::with_terminals(pool_terminals)
                 .with_mcp_registry(Arc::clone(&mcp_registry))
                 .with_gateway_tokens(Arc::clone(&gateway_tokens)),
@@ -2413,6 +2418,10 @@ impl AgentRuntime {
         tool_kind: &str,
         option_id: &str,
     ) {
+        let _guard = self
+            .remembered_permissions_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut map = self
             .store
             .get_setting("remembered_permissions")
@@ -2470,6 +2479,10 @@ impl AgentRuntime {
         instance_id: Option<&str>,
         tool_kind: Option<&str>,
     ) -> Result<(), crate::PultError> {
+        let _guard = self
+            .remembered_permissions_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(value) = self.store.get_setting("remembered_permissions")? else {
             return Ok(());
         };
