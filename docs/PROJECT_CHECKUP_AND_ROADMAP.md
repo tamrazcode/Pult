@@ -150,7 +150,7 @@
   - **Суть:** `git add -A .` даже с временным `GIT_INDEX_FILE` хеширует и пишет все неотслеживаемые файлы в реальную `.git/objects` при каждом обновлении диффа; команды `git` запускаются без `.kill_on_drop(true)` и без RAII-удаления `%TEMP%\pult-index-*`; `ensure_pult_ignored` ломается на связанных worktree/submodule (где `.git` — файл); ветки `refs/pult/checkpoints/*` никогда не чистятся.
   - **Решение:** Заменить `git add -A .` в `diff_summary` на `git diff --numstat` + `git status --porcelain -z -uall`, включить `kill_on_drop(true)` и `Drop`-гард индекса, искать `info/exclude` через `git rev-parse --git-path info/exclude`, удалять старые чекпоинты при удалении треда и ограничивать их число на тред.
 
-- [ ] **P1-5. Виртуализация `Sidebar` и `O(T)` группировка проектов**
+- [x] **P1-5. Виртуализация `Sidebar` и `O(T)` группировка проектов**
   - **Где:** [src/components/layout/Sidebar.tsx](../src/components/layout/Sidebar.tsx) (`L706-787`), [src/stores/threads.ts](../src/stores/threads.ts) (`L45-97`), [src/components/ui/FadeText.tsx](../src/components/ui/FadeText.tsx).
   - **Суть:** При 3 000 чатов монтируются `22 026` DOM-узлов и 3 000 `ResizeObserver` в `<FadeText>`, а поиск тормозит до `164 мс` на символ из-за `O(P × T)` проходов.
   - **Решение:** Перевести плоский список видимых строк `ProjectRow | ThreadRow` на `useVirtualRows`, группировать треды в `Map<projectId, Thread[]>` за один `O(T)` проход, заменить per-row `ResizeObserver` в `FadeText` на CSS `mask-image` / `text-overflow` и вынести `waitingThreadIds: Set<string>` на уровень стора.

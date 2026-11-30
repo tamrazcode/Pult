@@ -559,6 +559,8 @@ interface RunsState {
   activeElicitation: ElicitationSurface | null;
   /** Later requests in arrival order; the head is promoted on answer. */
   elicitationQueue: ElicitationSurface[];
+  /** Threads parked on an approval or the surfaced elicitation (sidebar dot). */
+  waitingThreadIds: ReadonlySet<string>;
   /** Mode picked per thread, applied when its next run starts ("" = /chat). */
   desiredModeByThread: Record<string, string>;
   /** Remembers the picker's choice before a run exists. */
@@ -607,6 +609,7 @@ export const useRunsStore = create<RunsState>((set, get) => ({
   pendingUserByThread: {},
   activeElicitation: null,
   elicitationQueue: [],
+  waitingThreadIds: new Set<string>(),
   desiredModeByThread: {},
   desiredConfigByThread: {},
 
@@ -648,6 +651,14 @@ export const useRunsStore = create<RunsState>((set, get) => ({
         s.activeElicitation && runIds.has(s.activeElicitation.runId)
           ? (elicitationQueue.shift() ?? null)
           : s.activeElicitation;
+      const waitingThreadIds = syncWaitingThreads(
+        s.waitingThreadIds,
+        { runsByThread, viewsByRun, activeElicitation },
+        [
+          threadId,
+          activeElicitation ? threadIdForRun({ runsByThread }, activeElicitation.runId) : undefined,
+        ],
+      );
       return {
         runsByThread,
         viewsByRun,
@@ -661,6 +672,7 @@ export const useRunsStore = create<RunsState>((set, get) => ({
         cancellingByRun,
         activeElicitation,
         elicitationQueue,
+        waitingThreadIds,
       };
     }),
 
@@ -679,10 +691,18 @@ export const useRunsStore = create<RunsState>((set, get) => ({
       // user_message event (which arrives right after run:started).
       const { [run.threadId]: _dropped, ...pendingUserByThread } = s.pendingUserByThread;
       void _dropped;
+      const runsByThread = { ...s.runsByThread, [run.threadId]: nextRuns };
       return {
-        runsByThread: { ...s.runsByThread, [run.threadId]: nextRuns },
+        runsByThread,
         viewsByRun,
         pendingUserByThread,
+        // Early run events land in a seeded view before runs_dispatch resolves;
+        // registering the run is when its thread can join the waiting index.
+        waitingThreadIds: syncWaitingThreads(
+          s.waitingThreadIds,
+          { runsByThread, viewsByRun, activeElicitation: s.activeElicitation },
+          [run.threadId],
+        ),
       };
     }),
 
@@ -830,10 +850,16 @@ export const useRunsStore = create<RunsState>((set, get) => ({
           files[i] = live;
         }
       }
+      const runsByThread = { ...s.runsByThread, [threadId]: sorted };
       return {
-        runsByThread: { ...s.runsByThread, [threadId]: sorted },
+        runsByThread,
         viewsByRun,
         appliedEvents,
+        waitingThreadIds: syncWaitingThreads(
+          s.waitingThreadIds,
+          { runsByThread, viewsByRun, activeElicitation: s.activeElicitation },
+          [threadId],
+        ),
         commandsByThread:
           commands !== undefined
             ? { ...s.commandsByThread, [threadId]: commands }
@@ -979,24 +1005,50 @@ export const useRunsStore = create<RunsState>((set, get) => ({
           }
         }
       }
+      const viewsByRun = viewChanged ? { ...s.viewsByRun, [runId]: view } : s.viewsByRun;
+      // Only an approval appearing/disappearing or a different active
+      // elicitation run can change which threads are waiting. Text, command,
+      // file and same-run elicitation batches must not scan runs or replace
+      // the set (identity is what keeps the sidebar quiet while streaming).
+      const approvalChanged =
+        Boolean(s.viewsByRun[runId]?.pendingApproval) !== Boolean(view.pendingApproval);
+      const elicitationChanged = activeElicitation?.runId !== s.activeElicitation?.runId;
+      let waitingThreadIds = s.waitingThreadIds;
+      if (approvalChanged || elicitationChanged) {
+        const previousElicitationThreadId =
+          elicitationChanged && s.activeElicitation
+            ? threadIdForRun(s, s.activeElicitation.runId)
+            : undefined;
+        const nextElicitationThreadId =
+          elicitationChanged && activeElicitation
+            ? threadIdForRun({ runsByThread }, activeElicitation.runId)
+            : undefined;
+        waitingThreadIds = syncWaitingThreads(
+          s.waitingThreadIds,
+          { runsByThread, viewsByRun, activeElicitation },
+          [threadId, previousElicitationThreadId, nextElicitationThreadId],
+        );
+      }
       if (
         !viewChanged &&
         !cancellingChanged &&
         filesByThread === s.filesByThread &&
         activeElicitation === s.activeElicitation &&
         elicitationQueue === s.elicitationQueue &&
-        commandsByThread === s.commandsByThread
+        commandsByThread === s.commandsByThread &&
+        waitingThreadIds === s.waitingThreadIds
       ) {
         return s;
       }
       return {
         runsByThread,
-        viewsByRun: viewChanged ? { ...s.viewsByRun, [runId]: view } : s.viewsByRun,
+        viewsByRun,
         appliedEvents: applied ? { ...s.appliedEvents, [runId]: applied } : s.appliedEvents,
         commandsByThread,
         filesByThread,
         activeElicitation,
         elicitationQueue,
+        waitingThreadIds,
         ...(cancellingChanged ? { cancellingByRun } : {}),
       };
     }),
@@ -1017,12 +1069,28 @@ export const useRunsStore = create<RunsState>((set, get) => ({
     })),
   setElicitation: (surface) =>
     set((s) => {
-      if (!surface) return { activeElicitation: null, elicitationQueue: [] };
+      const previousThreadId = s.activeElicitation
+        ? threadIdForRun(s, s.activeElicitation.runId)
+        : undefined;
+      const sync = (activeElicitation: ElicitationSurface | null) =>
+        syncWaitingThreads(
+          s.waitingThreadIds,
+          { runsByThread: s.runsByThread, viewsByRun: s.viewsByRun, activeElicitation },
+          [
+            previousThreadId,
+            activeElicitation ? threadIdForRun(s, activeElicitation.runId) : undefined,
+          ],
+        );
+      if (!surface) {
+        return { activeElicitation: null, elicitationQueue: [], waitingThreadIds: sync(null) };
+      }
       if (s.activeElicitation?.requestId === surface.requestId) {
-        return { activeElicitation: surface };
+        return { activeElicitation: surface, waitingThreadIds: sync(surface) };
       }
       if (s.elicitationQueue.some((item) => item.requestId === surface.requestId)) return {};
-      if (!s.activeElicitation) return { activeElicitation: surface };
+      if (!s.activeElicitation) {
+        return { activeElicitation: surface, waitingThreadIds: sync(surface) };
+      }
       // A second question must not hide the first: queue it until answered.
       return { elicitationQueue: [...s.elicitationQueue, surface] };
     }),
@@ -1034,7 +1102,19 @@ export const useRunsStore = create<RunsState>((set, get) => ({
         };
       }
       const [next, ...rest] = s.elicitationQueue;
-      return { activeElicitation: next ?? null, elicitationQueue: rest };
+      const activeElicitation = next ?? null;
+      return {
+        activeElicitation,
+        elicitationQueue: rest,
+        waitingThreadIds: syncWaitingThreads(
+          s.waitingThreadIds,
+          { runsByThread: s.runsByThread, viewsByRun: s.viewsByRun, activeElicitation },
+          [
+            s.activeElicitation ? threadIdForRun(s, s.activeElicitation.runId) : undefined,
+            next ? threadIdForRun(s, next.runId) : undefined,
+          ],
+        ),
+      };
     }),
   setDesiredMode: (threadId, modeId) =>
     set((s) => ({
@@ -1079,6 +1159,47 @@ function configValueFits(option: SessionConfigOption, value: ConfigOptionValue):
       ? (option.options as SessionConfigSelectGroup[]).flatMap((group) => group.options)
       : (option.options as SessionConfigSelectOption[]);
   return flat.some((candidate) => candidate.value === value);
+}
+
+/** Sidebar truth: a registered run is parked on an approval or the surfaced elicitation. */
+function threadIsWaiting(
+  s: {
+    runsByThread: Record<string, Run[]>;
+    viewsByRun: Record<string, RunView>;
+    activeElicitation: ElicitationSurface | null;
+  },
+  threadId: string | undefined,
+): boolean {
+  if (!threadId) return false;
+  return (s.runsByThread[threadId] ?? []).some(
+    (run) =>
+      Boolean(s.viewsByRun[run.id]?.pendingApproval) || s.activeElicitation?.runId === run.id,
+  );
+}
+
+/**
+ * Re-derives the waiting flag for just the affected threads. Returns the same
+ * set when nothing changed, so ordinary events never re-render the sidebar.
+ */
+function syncWaitingThreads(
+  waiting: ReadonlySet<string>,
+  s: {
+    runsByThread: Record<string, Run[]>;
+    viewsByRun: Record<string, RunView>;
+    activeElicitation: ElicitationSurface | null;
+  },
+  threadIds: Array<string | undefined>,
+): ReadonlySet<string> {
+  let next: Set<string> | null = null;
+  for (const threadId of threadIds) {
+    if (!threadId) continue;
+    const isWaiting = threadIsWaiting(s, threadId);
+    if (isWaiting === waiting.has(threadId)) continue;
+    next ??= new Set(waiting);
+    if (isWaiting) next.add(threadId);
+    else next.delete(threadId);
+  }
+  return next ?? waiting;
 }
 
 function threadIdForRun(

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { useRef } from "react";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { useVirtualRows } from "../src/components/diff/useVirtualRows";
@@ -43,6 +43,57 @@ function Harness({ api, count = 50 }: { api: { current: Api | null }; count?: nu
 }
 
 describe("useVirtualRows", () => {
+  it("reuses row positions across scroll events with stable keys and estimates", () => {
+    const getItemKey = vi.fn((index: number) => `row-${index}`);
+    const estimateHeight = vi.fn(() => 36);
+    function LargeList() {
+      const scrollRef = useRef<HTMLDivElement>(null);
+      const { onScroll, virtualItems } = useVirtualRows({
+        count: 3_000,
+        getItemKey,
+        estimateHeight,
+        scrollRef,
+      });
+      return (
+        <div ref={scrollRef} onScroll={onScroll} data-testid="large-scroll">
+          {virtualItems.map(({ key, index }) => (
+            <div key={key}>{index}</div>
+          ))}
+        </div>
+      );
+    }
+
+    render(<LargeList />);
+    const list = screen.getByTestId("large-scroll");
+    getItemKey.mockClear();
+    estimateHeight.mockClear();
+    list.scrollTop = 36_000;
+    fireEvent.scroll(list);
+    expect(screen.getByText("1000")).toBeInTheDocument();
+    expect(getItemKey.mock.calls.length).toBeLessThan(100);
+    expect(estimateHeight.mock.calls.length).toBeLessThan(100);
+  });
+
+  it("anchors only rows above the viewport when multiple row heights change together", () => {
+    const api: { current: Api | null } = { current: null };
+    render(<Harness api={api} />);
+    const scroll = screen.getByTestId("scroll");
+    scroll.scrollTop = 100;
+    fireEvent.scroll(scroll);
+
+    const resized = (height: number) => {
+      const element = document.createElement("div");
+      element.getBoundingClientRect = () => ({ height }) as DOMRect;
+      return element;
+    };
+    act(() => {
+      api.current?.measureElement("row-0", resized(134));
+      api.current?.measureElement("row-4", resized(84));
+    });
+
+    expect(scroll.scrollTop).toBe(200);
+  });
+
   it("measures dynamic heights, anchors scroll, and slices on scroll", () => {
     const api: { current: Api | null } = { current: null };
     render(<Harness api={api} />);

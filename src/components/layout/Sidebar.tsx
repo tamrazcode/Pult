@@ -30,7 +30,12 @@ import {
   type AppUpdateInfo,
 } from "../../lib/ipc";
 import { useUiStore } from "../../stores/ui";
-import { buildSidebarGroups, useThreadsStore, type SidebarFilter } from "../../stores/threads";
+import {
+  buildSidebarGroups,
+  useThreadsStore,
+  type SidebarFilter,
+  type SidebarGroup,
+} from "../../stores/threads";
 import { useProjectsStore } from "../../stores/projects";
 import { useSettingsStore } from "../../stores/settings";
 import { useDraftsStore } from "../../stores/drafts";
@@ -44,6 +49,7 @@ import { projectInitials, projectMonogram } from "../../lib/projectColor";
 import { FadeText } from "../ui/FadeText";
 import { CreateProjectDialog } from "../projects/CreateProjectDialog";
 import { ProjectSettingsDialog } from "../projects/ProjectSettingsDialog";
+import { useVirtualRows } from "../diff/useVirtualRows";
 import { SidebarToggleButton } from "./WindowChrome";
 
 const UPDATE_RING = 2 * Math.PI * 13;
@@ -55,6 +61,44 @@ const FILTERS: Array<{ id: SidebarFilter; labelKey: string }> = [
   { id: "working", labelKey: "sidebar.filter.working" },
   { id: "archived", labelKey: "sidebar.filter.archived" },
 ];
+
+type SidebarRow =
+  | { kind: "header"; key: string; project: Project | null; collapsed: boolean }
+  | { kind: "thread"; key: string; thread: Thread };
+
+// shortcut: one-line tailwind rows are fixed 36px, so no row observer mounts;
+// measure rows instead if sidebar content can ever wrap.
+const ROW_HEIGHT = 36;
+const NO_PROJECT_HEADER_HEIGHT = 32;
+const THREAD_GAP = 4; // space-y-1 between thread rows
+const GROUP_GAP = 12; // section mb-3 between groups
+
+/** Expanded groups as typed rows: headers and threads share one virtual list. */
+function buildSidebarRows(groups: SidebarGroup[], collapsedProjects: string[]): SidebarRow[] {
+  const collapsed = new Set(collapsedProjects);
+  const rows: SidebarRow[] = [];
+  for (const group of groups) {
+    const project = group.project;
+    const id = project?.id ?? "__none__";
+    const isCollapsed = collapsed.has(id);
+    rows.push({ kind: "header", key: `header:${id}`, project, collapsed: isCollapsed });
+    if (isCollapsed) continue;
+    for (const thread of group.threads) {
+      rows.push({ kind: "thread", key: `thread:${thread.id}`, thread });
+    }
+  }
+  return rows;
+}
+
+function sidebarRowHeight(rows: SidebarRow[], index: number): number {
+  const row = rows[index];
+  if (!row) return 0;
+  const base =
+    row.kind === "header" && row.project === null ? NO_PROJECT_HEADER_HEIGHT : ROW_HEIGHT;
+  const next = rows[index + 1];
+  if (!next || next.kind === "header") return base + GROUP_GAP;
+  return row.kind === "thread" ? base + THREAD_GAP : base;
+}
 
 function relativeTime(ts: number): string {
   const seconds = Math.max(0, Math.round((Date.now() - ts) / 1000));
@@ -90,14 +134,7 @@ function ThreadRow({
   const t = useT();
   // A parked approval or elicitation is not "working": the user must see
   // which thread is waiting for a decision even from another thread.
-  const waiting = useRunsStore((s) => {
-    const runs = s.runsByThread[thread.id];
-    if (!runs || runs.length === 0) return false;
-    return runs.some((run) => {
-      if (s.viewsByRun[run.id]?.pendingApproval) return true;
-      return s.activeElicitation?.runId === run.id;
-    });
-  });
+  const waiting = useRunsStore((s) => s.waitingThreadIds.has(thread.id));
   const working = thread.status === "working" || thread.status === "waiting";
   const renameDone = useRef(false);
   useEffect(() => {
@@ -315,6 +352,7 @@ export function Sidebar({ width }: { width: number }) {
     status: WorktreeDirtyStatus;
   } | null>(null);
   const filterRef = useRef<HTMLDivElement>(null);
+  const navRef = useRef<HTMLElement>(null);
   const progressPercent =
     updateProgress.total && updateProgress.total > 0
       ? Math.min(100, (updateProgress.downloaded / updateProgress.total) * 100)
@@ -424,6 +462,24 @@ export function Sidebar({ width }: { width: number }) {
     () => buildSidebarGroups(projects, threads, { query, filter, unreadIds: unreadSet }),
     [projects, threads, query, filter, unreadSet],
   );
+  const rows = useMemo(
+    () => buildSidebarRows(groups, collapsedProjects),
+    [groups, collapsedProjects],
+  );
+  const getRowKey = useCallback((index: number) => rows[index]?.key ?? "", [rows]);
+  const estimateRowHeight = useCallback((index: number) => sidebarRowHeight(rows, index), [rows]);
+  const keepMountedKeys = useMemo(
+    () => (renamingId ? [`thread:${renamingId}`] : undefined),
+    [renamingId],
+  );
+  const { totalHeight, virtualItems, onScroll } = useVirtualRows({
+    count: rows.length,
+    getItemKey: getRowKey,
+    estimateHeight: estimateRowHeight,
+    scrollRef: navRef,
+    overscan: 6,
+    keepMountedKeys,
+  });
 
   const openThread = (thread: Thread) => {
     useThreadsStore.getState().setActiveThread(thread.id);
@@ -703,87 +759,93 @@ export function Sidebar({ width }: { width: number }) {
         </button>
       </div>
 
-      <nav className="min-h-0 flex-1 overflow-y-auto px-2 pb-4" aria-label={t("sidebar.threads")}>
-        {groups.map((group) => {
-          const key = group.project?.id ?? "__none__";
-          const noProjectCollapsed = collapsedProjects.includes("__none__");
-          const isCollapsed = group.project
-            ? collapsedProjects.includes(group.project.id)
-            : noProjectCollapsed;
-          return (
-            <section key={key} className="mb-3">
-              {group.project ? (
-                <ProjectRow
-                  project={group.project}
-                  collapsed={isCollapsed}
-                  onToggle={() => useUiStore.getState().toggleProjectCollapsed(group.project!.id)}
-                  onNewThread={() => newThread(group.project)}
-                  onStar={() => void useProjectsStore.getState().togglePin(group.project!.id)}
-                  onContextMenu={(event) => {
-                    event.preventDefault();
-                    setMenu({ x: event.clientX, y: event.clientY, project: group.project! });
-                  }}
-                />
-              ) : (
-                <div className="flex items-center gap-2 rounded-(--radius-sm) py-1.5 pr-2 pl-3 transition hover:bg-hover">
-                  <span className="flex h-4 w-4 shrink-0 items-center justify-center text-text-tertiary">
-                    <SquareDashed size={14} />
-                  </span>
-                  <button
-                    type="button"
-                    aria-expanded={!noProjectCollapsed}
-                    onClick={() => useUiStore.getState().toggleProjectCollapsed("__none__")}
-                    className="min-w-0 flex-1 truncate text-left text-sm font-medium text-text-primary"
-                  >
-                    {t("sidebar.noProject")}
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={
-                      noProjectCollapsed ? t("sidebar.expandProject") : t("sidebar.collapseProject")
+      <nav
+        ref={navRef}
+        onScroll={onScroll}
+        className="min-h-0 flex-1 overflow-y-auto px-2 pb-4"
+        aria-label={t("sidebar.threads")}
+      >
+        <div style={{ height: totalHeight, position: "relative" }}>
+          {virtualItems.map((item) => {
+            const row = rows[item.index];
+            if (!row) return null;
+            const slot = { position: "absolute" as const, top: item.offsetTop, left: 0, right: 0 };
+            if (row.kind === "thread") {
+              const thread = row.thread;
+              return (
+                <div key={item.key} style={slot}>
+                  <ThreadRow
+                    thread={thread}
+                    active={pathname === `/thread/${thread.id}` || activeThreadId === thread.id}
+                    unread={unreadSet.has(thread.id)}
+                    draft={Boolean(
+                      drafts[thread.id]?.trim() ||
+                      attachmentDrafts[thread.id]?.images.length ||
+                      attachmentDrafts[thread.id]?.files.length,
+                    )}
+                    onNavigate={() => openThread(thread)}
+                    onStar={() =>
+                      void useThreadsStore.getState().setThreadPinned(thread.id, !thread.pinned)
                     }
-                    aria-expanded={!noProjectCollapsed}
-                    data-project-chevron="right"
-                    onClick={() => useUiStore.getState().toggleProjectCollapsed("__none__")}
-                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded-(--radius-sm) text-text-tertiary transition hover:bg-hover hover:text-text-secondary"
-                  >
-                    {noProjectCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
-                  </button>
+                    renaming={renamingId === thread.id}
+                    onRename={(title) => {
+                      setRenamingId(null);
+                      if (title) void useThreadsStore.getState().renameThread(thread.id, title);
+                    }}
+                    onContextMenu={(event) => {
+                      event.preventDefault();
+                      setMenu({ x: event.clientX, y: event.clientY, thread });
+                    }}
+                  />
                 </div>
-              )}
-              {!isCollapsed && (
-                <div className="space-y-1">
-                  {group.threads.map((thread) => (
-                    <ThreadRow
-                      key={thread.id}
-                      thread={thread}
-                      active={pathname === `/thread/${thread.id}` || activeThreadId === thread.id}
-                      unread={unreadSet.has(thread.id)}
-                      draft={Boolean(
-                        drafts[thread.id]?.trim() ||
-                        attachmentDrafts[thread.id]?.images.length ||
-                        attachmentDrafts[thread.id]?.files.length,
-                      )}
-                      onNavigate={() => openThread(thread)}
-                      onStar={() =>
-                        void useThreadsStore.getState().setThreadPinned(thread.id, !thread.pinned)
+              );
+            }
+            const project = row.project;
+            return (
+              <div key={item.key} style={slot}>
+                {project ? (
+                  <ProjectRow
+                    project={project}
+                    collapsed={row.collapsed}
+                    onToggle={() => useUiStore.getState().toggleProjectCollapsed(project.id)}
+                    onNewThread={() => newThread(project)}
+                    onStar={() => void useProjectsStore.getState().togglePin(project.id)}
+                    onContextMenu={(event) => {
+                      event.preventDefault();
+                      setMenu({ x: event.clientX, y: event.clientY, project });
+                    }}
+                  />
+                ) : (
+                  <div className="flex items-center gap-2 rounded-(--radius-sm) py-1.5 pr-2 pl-3 transition hover:bg-hover">
+                    <span className="flex h-4 w-4 shrink-0 items-center justify-center text-text-tertiary">
+                      <SquareDashed size={14} />
+                    </span>
+                    <button
+                      type="button"
+                      aria-expanded={!row.collapsed}
+                      onClick={() => useUiStore.getState().toggleProjectCollapsed("__none__")}
+                      className="min-w-0 flex-1 truncate text-left text-sm font-medium text-text-primary"
+                    >
+                      {t("sidebar.noProject")}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={
+                        row.collapsed ? t("sidebar.expandProject") : t("sidebar.collapseProject")
                       }
-                      renaming={renamingId === thread.id}
-                      onRename={(title) => {
-                        setRenamingId(null);
-                        if (title) void useThreadsStore.getState().renameThread(thread.id, title);
-                      }}
-                      onContextMenu={(event) => {
-                        event.preventDefault();
-                        setMenu({ x: event.clientX, y: event.clientY, thread });
-                      }}
-                    />
-                  ))}
-                </div>
-              )}
-            </section>
-          );
-        })}
+                      aria-expanded={!row.collapsed}
+                      data-project-chevron="right"
+                      onClick={() => useUiStore.getState().toggleProjectCollapsed("__none__")}
+                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-(--radius-sm) text-text-tertiary transition hover:bg-hover hover:text-text-secondary"
+                    >
+                      {row.collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
       </nav>
 
       <footer className="p-3">

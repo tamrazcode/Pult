@@ -22,6 +22,8 @@ describe("runs store", () => {
       queueByThread: {},
       filesByThread: {},
       activeElicitation: null,
+      elicitationQueue: [],
+      waitingThreadIds: new Set(),
     });
   });
 
@@ -32,6 +34,78 @@ describe("runs store", () => {
     expect(runs.map((r) => r.id)).toEqual(["r1", "r2"]);
     expect(useRunsStore.getState().viewsByRun["r2"].streaming).toBe(true);
     expect(useRunsStore.getState().viewsByRun["r1"].streaming).toBe(false);
+  });
+
+  it("indexes early approvals once their run is registered and removes resolved waits", () => {
+    const store = useRunsStore.getState();
+    const waiting = () => useRunsStore.getState().waitingThreadIds;
+    store.receiveRunEvent("early", {
+      id: "request",
+      runId: "early",
+      seq: 0,
+      ts: 0,
+      kind: "approval_request",
+      payload: { requestId: "decision", title: "Write file", options: [] },
+    });
+    expect(waiting().has("first")).toBe(false);
+
+    store.registerRun(run("early", "first", "running"));
+    store.registerRun(run("other", "second", "running"));
+    expect([...waiting()]).toEqual(["first"]);
+    const beforeDelta = waiting();
+    store.receiveRunEvent("other", {
+      id: "delta",
+      runId: "other",
+      seq: 0,
+      ts: 0,
+      kind: "agent_message_delta",
+      payload: { delta: "text" },
+    });
+    expect(waiting()).toBe(beforeDelta);
+
+    store.receiveRunEvent("early", {
+      id: "response",
+      runId: "early",
+      seq: 1,
+      ts: 1,
+      kind: "approval_response",
+      payload: { requestId: "decision" },
+    });
+    expect(waiting().has("first")).toBe(false);
+  });
+
+  it("indexes hydrated approvals and moves waiting state when an elicitation is promoted", () => {
+    const store = useRunsStore.getState();
+    const waiting = () => [...useRunsStore.getState().waitingThreadIds];
+    store.hydrateThread(
+      "first",
+      [run("r1", "first", "running")],
+      [
+        {
+          id: "request",
+          runId: "r1",
+          seq: 0,
+          ts: 0,
+          kind: "approval_request",
+          payload: { requestId: "decision", title: "Write", options: [] },
+        },
+      ],
+      [],
+      "r1",
+    );
+    expect(waiting()).toEqual(["first"]);
+
+    store.registerRun(run("r2", "second", "running"));
+    store.setElicitation({ runId: "r1", requestId: "q1", message: "one", detail: {} });
+    store.setElicitation({ runId: "r2", requestId: "q2", message: "two", detail: {} });
+    expect(waiting()).toEqual(["first"]);
+    store.hydrateThread("first", [run("r1", "first", "finished")], [], [], null);
+    expect(waiting()).toEqual(["first"]);
+
+    store.clearElicitation("q1");
+    expect(waiting()).toEqual(["second"]);
+    store.dropThreadState("second");
+    expect(waiting()).toEqual([]);
   });
 
   it("keeps a view that already received events instead of reseeding it", () => {

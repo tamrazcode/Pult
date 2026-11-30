@@ -85,6 +85,7 @@ vi.mock("@tanstack/react-router", () => ({
 
 import { Composer } from "../src/components/chat/Composer";
 import { Sidebar } from "../src/components/layout/Sidebar";
+import { FadeText } from "../src/components/ui/FadeText";
 import { useProjectsStore } from "../src/stores/projects";
 import { useRunsStore } from "../src/stores/runs";
 import { buildSidebarGroups, useThreadsStore } from "../src/stores/threads";
@@ -123,6 +124,33 @@ const makeThread = (
 });
 
 describe("buildSidebarGroups", () => {
+  it("reads each thread's project id a bounded number of times across 100 projects", () => {
+    const projects = Array.from({ length: 100 }, (_, index) =>
+      makeProject(`p-${index}`, `Project ${index}`),
+    );
+    let reads = 0;
+    const threads = Array.from({ length: 3_000 }, (_, index) => {
+      const thread = makeThread(`t-${index}`, `Topic ${index}`, { updatedAt: index });
+      const projectId = projects[index % projects.length].id;
+      return Object.defineProperty(thread, "projectId", {
+        get: () => {
+          reads += 1;
+          return projectId;
+        },
+      });
+    });
+
+    const groups = buildSidebarGroups(projects, threads, {
+      query: "Topic",
+      filter: "all",
+      unreadIds: new Set(),
+    });
+
+    expect(groups).toHaveLength(100);
+    expect(groups.every((group) => group.threads.length === 30)).toBe(true);
+    expect(reads).toBeLessThanOrEqual(threads.length * 2);
+  });
+
   it("sorts pinned projects above unpinned and alphabetically within each tier", () => {
     const projects = [
       makeProject("p-z", "Zeta", { pinned: false }),
@@ -283,6 +311,26 @@ describe("buildSidebarGroups", () => {
   });
 });
 
+it("truncates sidebar labels without a ResizeObserver for each label", () => {
+  let observed = 0;
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {
+        observed += 1;
+      }
+      disconnect() {}
+    },
+  );
+  try {
+    render(<FadeText text="A complete accessible title" />);
+    expect(screen.getByText("A complete accessible title")).toBeInTheDocument();
+    expect(observed).toBe(0);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 describe("Sidebar", () => {
   const alpha = makeProject("p1", "Alpha", { color: "#346bf1" });
   const beta = makeProject("p2", "Beta", { color: "#10b981", pinned: true });
@@ -347,11 +395,59 @@ describe("Sidebar", () => {
       commandsByThread: {},
       queueByThread: {},
       activeElicitation: null,
+      waitingThreadIds: new Set(),
     });
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it("mounts only a viewport of 3000 threads and shows later rows when scrolled", async () => {
+    const threads = Array.from({ length: 3_000 }, (_, index) =>
+      makeThread(`large-${index}`, `Topic ${index}`, {
+        projectId: alpha.id,
+        updatedAt: 3_000 - index,
+      }),
+    );
+    threadsList.mockResolvedValue(threads);
+    useThreadsStore.setState({ threads });
+
+    render(<Sidebar width={288} />);
+    const list = screen.getByRole("navigation");
+    const mountedThreads = () => [
+      ...list.querySelectorAll<HTMLAnchorElement>('a[href^="/thread/"]'),
+    ];
+    expect(mountedThreads().some((link) => link.textContent?.includes("Topic 0"))).toBe(true);
+    expect(mountedThreads().length).toBeLessThan(100);
+
+    Object.defineProperty(list, "clientHeight", { configurable: true, value: 360 });
+    list.scrollTop = 36_000;
+    fireEvent.scroll(list);
+    const visible = mountedThreads();
+    expect(visible.length).toBeGreaterThan(0);
+    expect(visible.length).toBeLessThan(100);
+    expect(visible.some((link) => link.getAttribute("href") === "/thread/large-0")).toBe(false);
+    expect(visible.some((link) => Number(link.getAttribute("href")?.split("-").at(-1)) > 300)).toBe(
+      true,
+    );
+
+    list.scrollTop = 0;
+    fireEvent.scroll(list);
+    fireEvent.contextMenu(screen.getByText("Topic 0"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
+    const title = screen.getByRole("textbox", { name: "Thread title" });
+    expect(title).toHaveFocus();
+    fireEvent.change(title, { target: { value: "Edited while scrolling" } });
+
+    list.scrollTop = 36_000;
+    fireEvent.scroll(list);
+    expect(title).toHaveFocus();
+    expect(title).toHaveValue("Edited while scrolling");
+    fireEvent.keyDown(title, { key: "Enter" });
+    await waitFor(() =>
+      expect(threadsRename).toHaveBeenCalledWith("large-0", "Edited while scrolling"),
+    );
   });
 
   it("marks a thread whose run waits for a decision instead of a spinner", () => {
@@ -361,26 +457,22 @@ describe("Sidebar", () => {
       loaded: true,
       unreadIds: [],
     } as never);
-    useRunsStore.setState({
-      runsByThread: {
-        t1: [
-          {
-            id: "r1",
-            threadId: "t1",
-            idx: 0,
-            status: "running",
-            instanceId: "mock",
-            startedAt: 0,
-          },
-        ],
-      },
-      viewsByRun: {
-        r1: {
-          items: [],
-          streaming: true,
-          pendingApproval: { requestId: "p1", title: "Write file", options: [] },
-        },
-      },
+    const runs = useRunsStore.getState();
+    runs.registerRun({
+      id: "r1",
+      threadId: "t1",
+      idx: 0,
+      status: "running",
+      instanceId: "mock",
+      startedAt: 0,
+    });
+    runs.receiveRunEvent("r1", {
+      id: "decision",
+      runId: "r1",
+      seq: 0,
+      ts: 0,
+      kind: "approval_request",
+      payload: { requestId: "p1", title: "Write file", options: [] },
     });
 
     render(<Sidebar width={288} />);

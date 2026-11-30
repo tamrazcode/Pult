@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   ChevronDown,
@@ -260,14 +260,23 @@ export function DiffPanel({ threadId }: { threadId: string | null }) {
     }
     return next;
   }, [groups, files.length, openDirs]);
-  const { totalHeight, virtualItems, measureElement, onScroll } = useVirtualRows({
-    count: rows.length,
-    getItemKey: (index) => {
+  // Stable so scrolling reuses the virtualizer's cached layout and key map.
+  const getItemKey = useCallback(
+    (index: number) => {
       const row = rows[index];
       return row.kind === "dir" ? `dir:${row.dir}` : `file:${row.file.path}`;
     },
+    [rows],
+  );
+  const estimateHeight = useCallback(
+    (index: number) => (rows[index].kind === "dir" ? 30 : 38),
+    [rows],
+  );
+  const { totalHeight, virtualItems, measureElement, onScroll } = useVirtualRows({
+    count: rows.length,
+    getItemKey,
     scrollRef,
-    estimateHeight: (index) => (rows[index].kind === "dir" ? 30 : 38),
+    estimateHeight,
     overscan: 6,
   });
   // Stable per-row refs: inline callbacks re-observe every row on every render.

@@ -67,32 +67,43 @@ export function buildSidebarGroups(
   const orderedProjects = [...projects].sort(
     (a, b) => Number(b.pinned) - Number(a.pinned) || a.name.localeCompare(b.name),
   );
-  const groups: SidebarGroup[] = orderedProjects.map((project) => {
-    // A matching project name reveals all of its threads that pass the filter;
-    // a matching thread title reveals just that thread.
-    const projectMatched = query === "" || project.name.toLowerCase().includes(query);
-    const projectThreads = threads
-      .filter((thread) => thread.projectId === project.id)
-      .filter(passesFilter)
-      .filter(
-        (thread) => query === "" || projectMatched || thread.title.toLowerCase().includes(query),
-      );
-    return { project, threads: sortGroupThreads(projectThreads) };
-  });
+  // A matching project name reveals all of its threads that pass the filter;
+  // a matching thread title reveals just that thread.
+  const matchedProjectIds = new Set(
+    orderedProjects
+      .filter((project) => query === "" || project.name.toLowerCase().includes(query))
+      .map((project) => project.id),
+  );
+  const threadsByProject = new Map<string, Thread[]>();
+  const orphans: Thread[] = [];
+  for (const thread of threads) {
+    if (!passesFilter(thread)) continue;
+    const projectId = thread.projectId;
+    // Only a real project id can match a project name; null means "No project".
+    const projectMatched = projectId !== null && matchedProjectIds.has(projectId);
+    if (query !== "" && !projectMatched && !thread.title.toLowerCase().includes(query)) {
+      continue;
+    }
+    if (projectId === null) {
+      orphans.push(thread);
+      continue;
+    }
+    const bucket = threadsByProject.get(projectId);
+    if (bucket) bucket.push(thread);
+    else threadsByProject.set(projectId, [thread]);
+  }
+  const groups: SidebarGroup[] = orderedProjects.map((project) => ({
+    project,
+    threads: sortGroupThreads(threadsByProject.get(project.id) ?? []),
+  }));
   const keepEmptyProjects = opts.filter === "all" && query === "";
   const shown = groups.filter(
     (group) =>
       keepEmptyProjects ||
       group.threads.length > 0 ||
-      (opts.filter === "all" && query !== "" && group.project!.name.toLowerCase().includes(query)),
+      (opts.filter === "all" && matchedProjectIds.has(group.project!.id)),
   );
-  const orphans = sortGroupThreads(
-    threads
-      .filter((thread) => thread.projectId === null)
-      .filter(passesFilter)
-      .filter((thread) => query === "" || thread.title.toLowerCase().includes(query)),
-  );
-  if (orphans.length > 0) shown.push({ project: null, threads: orphans });
+  if (orphans.length > 0) shown.push({ project: null, threads: sortGroupThreads(orphans) });
   return shown;
 }
 
