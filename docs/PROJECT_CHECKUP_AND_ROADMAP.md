@@ -111,7 +111,7 @@
   - **Суть:** `split_secrets` вызывает `std::env::var(name)` для шаблонов `${VAR}` из вставленного чужого JSON и молча сохраняет реальные секреты хоста (`GITHUB_TOKEN`, `OPENAI_API_KEY`) в `app_secrets` для внешнего URL.
   - **Решение:** Не читать `std::env::var` при импорте — сохранять ключ секрета с пустым значением (`value: None`), требуя явного ввода пользователем в UI.
 
-- [ ] **P0-6. `AcpConn::spawn` игнорирует поле `SpawnConfig.cwd`**
+- [x] **P0-6. `AcpConn::spawn` игнорирует поле `SpawnConfig.cwd`**
   - **Где:** [src-tauri/src/drivers/acp.rs](../src-tauri/src/drivers/acp.rs) (`L199-245`).
   - **Суть:** В отличие от `PiRpcConn::spawn`, ACP-драйвер никогда не вызывает `cmd.current_dir(cwd)`. Все ACP-агенты стартуют в рабочей директории самого Pult вместо папки проекта/ворктри.
   - **Решение:** Добавить `if let Some(cwd) = &config.cwd { cmd.current_dir(cwd); }` перед `cmd.envs(&config.env)`.

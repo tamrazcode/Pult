@@ -106,6 +106,28 @@ fn sandbox_dir(tag: &str) -> PathBuf {
     dir
 }
 
+#[tokio::test]
+async fn spawn_starts_acp_in_the_configured_working_directory() {
+    if !mock_available() {
+        return;
+    }
+    let workspace = sandbox_dir("spawn-cwd");
+    let script_name = format!("pult-mock-acp-{}.mjs", crate::events::now_millis());
+    let script = workspace.join(&script_name);
+    std::fs::copy(fixture_path(), &script).expect("copy the mock into the workspace");
+
+    let mut config = spawn_config(&[]);
+    config.args = vec![script_name];
+    config.cwd = Some(workspace.clone());
+    let (conn, _streams) = AcpConn::spawn(&config).expect("spawn mock agent");
+    let initialized = conn.initialize().await;
+    conn.kill();
+    let _ = std::fs::remove_file(script);
+    let _ = std::fs::remove_dir(workspace);
+
+    initialized.expect("relative mock entry point resolves in the configured workspace");
+}
+
 /// Answer client-side requests the way the runtime would (fs rooted at the
 /// sandbox, permissions auto-allowed, elicitation cancelled).
 async fn answer_client_requests(

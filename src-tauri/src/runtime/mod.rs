@@ -2716,7 +2716,10 @@ fn mock_agent_script() -> Option<PathBuf> {
         candidates.push(cwd.join("fixtures/mock-acp-agent.mjs"));
         candidates.push(cwd.join("../fixtures/mock-acp-agent.mjs"));
     }
-    candidates.into_iter().find(|p| p.is_file())
+    let chosen = candidates.into_iter().find(|p| p.is_file())?;
+    // Agents spawn in the thread's workspace now, so the mock script argument
+    // must be absolute: PULT_MOCK_AGENT keeps meaning "relative to Pult's cwd".
+    std::path::absolute(&chosen).ok().map(clean_verbatim)
 }
 
 /// Everything one prompt turn needs; keeps run_turn's arity clippy-clean.

@@ -229,6 +229,11 @@ impl AcpConn {
         // pops a visible console window (the cascade the user saw).
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
+        // Agents see the workspace as their cwd; without this they inherit
+        // Pult's own directory (same contract as PiRpc's spawn).
+        if let Some(cwd) = &config.cwd {
+            cmd.current_dir(cwd);
+        }
         for key in &config.env_remove {
             cmd.env_remove(key);
         }
