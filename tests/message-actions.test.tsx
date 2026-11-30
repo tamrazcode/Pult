@@ -95,7 +95,6 @@ describe("MessageActions", () => {
           stopReason: "end_turn",
         },
       },
-      appliedEvents: {},
       commandsByThread: {},
       queueByThread: {},
     });

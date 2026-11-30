@@ -156,7 +156,6 @@ describe("Review regression findings (expected to fail until product fixes land)
     useRunsStore.setState({
       runsByThread: {},
       viewsByRun: {},
-      appliedEvents: {},
       commandsByThread: {},
       queueByThread: {},
       desiredModeByThread: {},

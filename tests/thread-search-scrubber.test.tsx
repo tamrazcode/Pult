@@ -68,7 +68,6 @@ beforeEach(() => {
   useRunsStore.setState({
     runsByThread: {},
     viewsByRun: {},
-    appliedEvents: {},
     commandsByThread: {},
     queueByThread: {},
     pendingUserByThread: {},

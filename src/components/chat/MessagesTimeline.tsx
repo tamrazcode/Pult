@@ -42,7 +42,8 @@ import {
   translate,
   useT,
 } from "../../lib/i18n";
-import { activeRunForThread, threadTimelineItems, useRunsStore } from "../../stores/runs";
+import { useRunsStore } from "../../stores/runs";
+import { useThreadTimeline, type TimelineRow } from "../../stores/threadTimeline";
 import { useSubagentsStore, isTaskActive, useThreadSubagents } from "../../stores/subagents";
 import { SubagentCard } from "./SubagentCard";
 import { SubagentGroupCard } from "./SubagentGroupCard";
@@ -67,6 +68,7 @@ import type {
   ApprovalRequest,
   ChatItem,
   CompactionChatItem,
+  RunView,
   ThoughtChatItem,
   ToolChatItem,
 } from "../../stores/runs";
@@ -92,6 +94,22 @@ import { HistoryTicks, type HistoryTick } from "./HistoryTicks";
 
 /** Tool kinds that change the worktree: the scrubber marks those turns. */
 const HISTORY_EDIT_KINDS = new Set(["edit", "delete", "move"]);
+
+/**
+ * A finished RunView keeps its identity, so its edit scan stays warm while a
+ * later run streams; only the live view is scanned again.
+ */
+const editsByView = new WeakMap<RunView, boolean>();
+
+function viewHasEditTool(view: RunView): boolean {
+  const cached = editsByView.get(view);
+  if (cached !== undefined) return cached;
+  const edited = view.items.some(
+    (item) => item.type === "tool" && HISTORY_EDIT_KINDS.has(normalizeToolKind(item)),
+  );
+  editsByView.set(view, edited);
+  return edited;
+}
 
 const TOOL_ICONS: Record<string, LucideIcon> = {
   read: Eye,
@@ -134,12 +152,8 @@ export function computeUserClampHeight(viewportHeight: number): number {
 
 export function MessagesTimeline({ threadId }: { threadId?: string }) {
   const t = useT();
-  const runs = useRunsStore((s) => (threadId ? s.runsByThread[threadId] : undefined));
-  const views = useRunsStore((s) => s.viewsByRun);
-  const activeRun = activeRunForThread(runs);
+  const { runs, views, entries, activeRun, view } = useThreadTimeline(threadId);
   const runId = activeRun?.id;
-  const view = useRunsStore((s) => (runId ? s.viewsByRun[runId] : undefined));
-  const entries = useMemo(() => threadTimelineItems(runs, views), [runs, views]);
   const pendingUser = useRunsStore((s) => (threadId ? s.pendingUserByThread[threadId] : undefined));
   const subagents = useThreadSubagents(threadId);
   const subagentGroups = useMemo(() => {
@@ -188,9 +202,7 @@ export function MessagesTimeline({ threadId }: { threadId?: string }) {
       const runView = views[run.id];
       const failed =
         Boolean(runView?.error) || runView?.stopReason === "failed" || run.status === "failed";
-      const edited = runView?.items.some(
-        (item) => item.type === "tool" && HISTORY_EDIT_KINDS.has(normalizeToolKind(item)),
-      );
+      const edited = runView !== undefined && viewHasEditTool(runView);
       kinds.set(run.id, failed ? "error" : edited ? "edit" : "user");
     }
     return kinds;
@@ -580,7 +592,7 @@ const ChatItemRow = memo(
     prev.runStartedAt === next.runStartedAt,
 );
 
-type TimelineEntry = ReturnType<typeof threadTimelineItems>[number];
+type TimelineEntry = TimelineRow;
 
 /** T3-style brake/ASCII spinner shown while the agent is working. */
 export function ThinkingAscii() {

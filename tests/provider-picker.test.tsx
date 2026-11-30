@@ -80,7 +80,6 @@ describe("ProviderModelPicker", () => {
     useRunsStore.setState({
       runsByThread: {},
       viewsByRun: {},
-      appliedEvents: {},
       commandsByThread: {},
       queueByThread: {},
       desiredModeByThread: {},

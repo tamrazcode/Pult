@@ -93,6 +93,8 @@ interface GitStore {
   undoRestore: (threadId: string) => Promise<boolean>;
   setViewMode: (mode: DiffViewMode) => void;
   loadGhAvailability: () => Promise<void>;
+  /** Drops cached full patches (worktree and checkpoint) but keeps Git metadata. */
+  evictThreadPatches: (threadId: string) => void;
   /** Drops a deleted thread's git state and any refresh it still has queued. */
   clearThread: (threadId: string) => void;
 }
@@ -353,6 +355,9 @@ export const useGitStore = create<GitStore>((set, get) => ({
     if (existing?.loading || existing?.file) return;
     const summary = state.diff?.files.find((file) => file.path === path);
     if (!summary) return;
+    // Identity guard: an evicted or superseded request must not repopulate.
+    // The hash keeps a same-patch refresh from dropping the loading entry.
+    const request: FilePatchState = { loading: true, patchHash: summary.patchHash };
 
     set((s) => {
       const prev = s.byThread[threadId] ?? emptyState();
@@ -361,7 +366,7 @@ export const useGitStore = create<GitStore>((set, get) => ({
           ...s.byThread,
           [threadId]: {
             ...prev,
-            filePatches: { ...prev.filePatches, [path]: { loading: true } },
+            filePatches: { ...prev.filePatches, [path]: request },
           },
         },
       };
@@ -371,7 +376,7 @@ export const useGitStore = create<GitStore>((set, get) => ({
       const file = await gitDiffFile(threadId, path, state.diff?.base ?? null);
       set((s) => {
         const prev = s.byThread[threadId];
-        if (!prev) return s;
+        if (!prev || prev.filePatches[path] !== request) return s;
         return {
           byThread: {
             ...s.byThread,
@@ -388,7 +393,7 @@ export const useGitStore = create<GitStore>((set, get) => ({
     } catch (err) {
       set((s) => {
         const prev = s.byThread[threadId];
-        if (!prev) return s;
+        if (!prev || prev.filePatches[path] !== request) return s;
         return {
           byThread: {
             ...s.byThread,
@@ -491,6 +496,8 @@ export const useGitStore = create<GitStore>((set, get) => ({
     const existing = active.filePatches[path];
     if (existing?.loading || existing?.file) return;
     const baseRunId = baseRunIdFor(prev.checkpoints, runId);
+    // Identity guard: an evicted or superseded request must not repopulate.
+    const request: FilePatchState = { loading: true };
 
     set((s) => {
       const state = s.byThread[threadId];
@@ -502,7 +509,7 @@ export const useGitStore = create<GitStore>((set, get) => ({
             ...state,
             activeCheckpoint: {
               ...state.activeCheckpoint,
-              filePatches: { ...state.activeCheckpoint.filePatches, [path]: { loading: true } },
+              filePatches: { ...state.activeCheckpoint.filePatches, [path]: request },
             },
           },
         },
@@ -513,7 +520,13 @@ export const useGitStore = create<GitStore>((set, get) => ({
       const file = await gitCheckpointDiffFile(threadId, runId, path, baseRunId);
       set((s) => {
         const state = s.byThread[threadId];
-        if (!state?.activeCheckpoint || state.activeCheckpoint.runId !== runId) return s;
+        if (
+          !state?.activeCheckpoint ||
+          state.activeCheckpoint.runId !== runId ||
+          state.activeCheckpoint.filePatches[path] !== request
+        ) {
+          return s;
+        }
         return {
           byThread: {
             ...s.byThread,
@@ -533,7 +546,13 @@ export const useGitStore = create<GitStore>((set, get) => ({
     } catch (err) {
       set((s) => {
         const state = s.byThread[threadId];
-        if (!state?.activeCheckpoint || state.activeCheckpoint.runId !== runId) return s;
+        if (
+          !state?.activeCheckpoint ||
+          state.activeCheckpoint.runId !== runId ||
+          state.activeCheckpoint.filePatches[path] !== request
+        ) {
+          return s;
+        }
         return {
           byThread: {
             ...s.byThread,
@@ -680,6 +699,26 @@ export const useGitStore = create<GitStore>((set, get) => ({
       }
     })();
     return ghInFlight;
+  },
+
+  evictThreadPatches: (threadId) => {
+    set((s) => {
+      const prev = s.byThread[threadId];
+      if (!prev) return s;
+      const active = prev.activeCheckpoint;
+      const hasCheckpointPatches = active !== null && Object.keys(active.filePatches).length > 0;
+      if (Object.keys(prev.filePatches).length === 0 && !hasCheckpointPatches) return s;
+      return {
+        byThread: {
+          ...s.byThread,
+          [threadId]: {
+            ...prev,
+            filePatches: {},
+            activeCheckpoint: hasCheckpointPatches ? { ...active, filePatches: {} } : active,
+          },
+        },
+      };
+    });
   },
 
   clearThread: (threadId) => {

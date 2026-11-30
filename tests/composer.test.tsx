@@ -163,7 +163,6 @@ describe("composer", () => {
     useRunsStore.setState({
       runsByThread: {},
       viewsByRun: {},
-      appliedEvents: {},
       commandsByThread: {},
       queueByThread: {},
       cancellingByRun: {},

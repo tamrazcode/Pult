@@ -94,7 +94,6 @@ describe("ChatHeader", () => {
     useRunsStore.setState({
       runsByThread: {},
       viewsByRun: {},
-      appliedEvents: {},
       commandsByThread: {},
       queueByThread: {},
       desiredModeByThread: {},
@@ -173,7 +172,6 @@ describe("Composer /chat dispatch", () => {
     useRunsStore.setState({
       runsByThread: {},
       viewsByRun: {},
-      appliedEvents: {},
       commandsByThread: {},
       queueByThread: {},
       desiredModeByThread: {},

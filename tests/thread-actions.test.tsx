@@ -75,7 +75,6 @@ describe("thread actions", () => {
     useRunsStore.setState({
       runsByThread: {},
       viewsByRun: {},
-      appliedEvents: {},
       queueByThread: {},
       desiredModeByThread: {},
       activeElicitation: null,

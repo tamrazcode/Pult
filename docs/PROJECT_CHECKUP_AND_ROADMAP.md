@@ -155,7 +155,7 @@
   - **Суть:** При 3 000 чатов монтируются `22 026` DOM-узлов и 3 000 `ResizeObserver` в `<FadeText>`, а поиск тормозит до `164 мс` на символ из-за `O(P × T)` проходов.
   - **Решение:** Перевести плоский список видимых строк `ProjectRow | ThreadRow` на `useVirtualRows`, группировать треды в `Map<projectId, Thread[]>` за один `O(T)` проход, заменить per-row `ResizeObserver` в `FadeText` на CSS `mask-image` / `text-overflow` и вынести `waitingThreadIds: Set<string>` на уровень стора.
 
-- [ ] **P1-6. LRU-вытеснение неактивных тредов из RAM, удаление мёртвого `filesByThread` и `O(1)` редьюсер `hydrateThread`**
+- [x] **P1-6. LRU-вытеснение неактивных тредов из RAM, удаление мёртвого `filesByThread` и `O(1)` редьюсер `hydrateThread`**
   - **Где:** [src/stores/runs.ts](../src/stores/runs.ts) (`L173-318`, `L521`, `L724-943`), [src/stores/git.ts](../src/stores/git.ts) (`L151`), [src/components/chat/MessagesTimeline.tsx](../src/components/chat/MessagesTimeline.tsx) (`L131`).
   - **Суть:** Посещённые треды никогда не выгружаются из памяти; `filesByThread` копит полные unified-диффы, но нигде не читается; `appliedEvents` клонирует `new Set(...)` на каждый батч (`O(E²)`); `MessagesTimeline` подписан на глобальный `s.viewsByRun` (пересчитываясь от фоновых тредов); `hydrateThread` копирует массив `items` на каждое событие (`O(E × I)`).
   - **Решение:** Удалить `filesByThread`; вынести `appliedEvents` в обычный модульный `Map<string, Set<string>>`; добавить мутабельный батч-сборщик `foldRunEventsMutable` с индексом `toolCallId -> idx`; хранить в памяти только активные + последние ~15 открытых тредов; подписать `MessagesTimeline` только на `RunView` текущего треда и мемоизировать завершённые runs.

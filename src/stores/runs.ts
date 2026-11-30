@@ -14,6 +14,27 @@ import type {
   TranscriptImage,
 } from "../lib/types";
 import { useThreadsStore } from "./threads";
+import { useGitStore } from "./git";
+import { createRunEventFold } from "./runEventFold";
+import type { RunEventFold } from "./runEventFold";
+import { threadTimelineItems } from "./threadTimeline";
+import type { TimelineRunEntry } from "./threadTimeline";
+import {
+  appliedEventsForView,
+  bindAppliedView,
+  evictRun,
+  forgetRecentThread,
+  forgetThreadRuns,
+  isRunEvicted,
+  markRunOwned,
+  ownerThreadForRun,
+  recentThreadIdsList,
+  resetAppliedEvents,
+  touchRecentThread,
+} from "./runHistoryCache";
+
+export { threadTimelineItems };
+export type { TimelineRunEntry };
 
 /** A surfaced elicitation awaiting the modal (§5.5). */
 export interface ElicitationSurface {
@@ -24,11 +45,12 @@ export interface ElicitationSurface {
 }
 
 /**
- * Run store (§4.2): raw runs per thread plus a RENDER VIEW per run. The view
- * is produced by the pure reducer `applyRunEvent`, so the whole event → UI
- * pipeline is immutable and unit-testable without a backend. Thread-level
- * state from session updates (slash commands, the message queue) lives beside
- * the run views; `session_info` renames feed the threads store directly.
+ * Run store (§4.2): raw runs per thread plus a RENDER VIEW per run. Views are
+ * folded by the shared `createRunEventFold` (live batches and transcript
+ * replay share one implementation), so the whole event → UI pipeline stays
+ * immutable and unit-testable without a backend. Thread-level state from
+ * session updates (slash commands, the message queue) lives beside the run
+ * views; `session_info` renames feed the threads store directly.
  */
 
 // ---- render model ----
@@ -86,15 +108,6 @@ export interface TraceChatItem {
   type: "trace";
   optionId: string;
   ts?: number;
-}
-
-/** One file the agent touched via the fs callbacks. */
-export interface FileChange {
-  runId: string;
-  path: string;
-  diff: string;
-  added: number;
-  removed: number;
 }
 
 /** Context compaction divider: one per compactionId, patched in place. */
@@ -157,10 +170,6 @@ export function emptyRunView(streaming = false): RunView {
 
 // ---- reducer helpers ----
 
-function defined<T>(value: T | null | undefined): T | undefined {
-  return value === null || value === undefined ? undefined : value;
-}
-
 /** A delta already folded into a compacted snapshot replay. */
 function isCoveredDelta(view: RunView, event: AppEvent): boolean {
   return (
@@ -204,257 +213,15 @@ function closeStreamingText(items: ChatItem[]): ChatItem[] {
   return changed ? next : items;
 }
 
-/** Appends a delta to the trailing item of `type`, creating one when the tail
- * is missing or misordered (e.g. text resuming after a tool row). */
-function appendTextDelta(
-  items: ChatItem[],
-  type: "assistant" | "thought",
-  delta: string,
-  ts: number,
-  startedAt?: number,
-): ChatItem[] {
-  const last = items[items.length - 1];
-  if (last && last.type === type) {
-    const next = [...items];
-    if (type === "thought") {
-      const thought = last as ThoughtChatItem;
-      next[next.length - 1] = { ...thought, text: thought.text + delta, endedAt: ts };
-    } else {
-      next[next.length - 1] = { ...last, text: last.text + delta };
-    }
-    return next;
-  }
-  const closed = closeStreamingText(items);
-  return [
-    ...closed,
-    type === "assistant"
-      ? { type: "assistant", text: delta, streaming: true, ts }
-      : {
-          type: "thought",
-          text: delta,
-          streaming: true,
-          startedAt: startedAt ?? ts,
-          endedAt: ts,
-        },
-  ];
-}
-
-function findToolIndex(items: ChatItem[], toolCallId: string): number {
-  return items.findIndex((item) => item.type === "tool" && item.toolCallId === toolCallId);
-}
-
-function findCompactionIndex(items: ChatItem[], compactionId: string): number {
-  return items.findIndex(
-    (item) => item.type === "compaction" && item.compactionId === compactionId,
-  );
-}
-
-/** Latest "Suggested commit message: …" line, computed once at run end. */
-function suggestedCommitFromItems(items: ChatItem[]): string | undefined {
-  let suggestion: string | undefined;
-  for (const item of items) {
-    if (item.type !== "assistant") continue;
-    for (const line of item.text.split("\n")) {
-      const match = /^suggested commit(?: message)?:\s*(.+)$/i.exec(line.trim());
-      if (match) suggestion = match[1].trim();
-    }
-  }
-  return suggestion;
-}
-
 /**
- * Pure reducer: folds one run event into a RunView. Never mutates `view`;
- * returns it unchanged when the event carries no render-relevant state.
+ * Pure single-event wrapper over the shared fold. Kept as the reducer's public
+ * interface (tests and callers that cannot batch); the store itself folds whole
+ * batches through one fold.
  */
 export function applyRunEvent(view: RunView, event: AppEvent): RunView {
-  switch (event.kind) {
-    case "user_message":
-      return {
-        ...view,
-        items: [
-          ...view.items,
-          {
-            type: "user",
-            text: event.payload.text,
-            images: event.payload.images,
-            ts: event.ts,
-          },
-        ],
-      };
-
-    case "agent_message_delta":
-      return {
-        ...view,
-        items: appendTextDelta(view.items, "assistant", event.payload.delta, event.ts),
-      };
-
-    case "agent_thought_delta":
-      return {
-        ...view,
-        items: appendTextDelta(
-          view.items,
-          "thought",
-          event.payload.delta,
-          event.ts,
-          event.payload.startedAt,
-        ),
-      };
-
-    case "tool_call": {
-      const payload = event.payload;
-      const idx = findToolIndex(view.items, payload.toolCallId);
-      if (idx >= 0) {
-        // Redelivery of the same tool call: patch the existing row.
-        const existing = view.items[idx];
-        if (existing.type !== "tool") return view;
-        const patched: ToolChatItem = {
-          ...existing,
-          title: payload.title || existing.title,
-          kind: payload.kind || existing.kind,
-          status: payload.status || existing.status,
-          locations: payload.locations.length > 0 ? payload.locations : existing.locations,
-          rawInput: defined(payload.rawInput) ?? existing.rawInput,
-          meta: defined(payload.meta) ?? existing.meta,
-          ts: existing.ts ?? event.ts,
-        };
-        const items = [...view.items];
-        items[idx] = patched;
-        return { ...view, items };
-      }
-      const toolItem: ToolChatItem = {
-        type: "tool",
-        toolCallId: payload.toolCallId,
-        title: payload.title,
-        kind: payload.kind,
-        status: payload.status,
-        locations: payload.locations,
-        rawInput: defined(payload.rawInput),
-        meta: defined(payload.meta),
-        ts: event.ts,
-      };
-      return { ...view, items: [...closeStreamingText(view.items), toolItem] };
-    }
-
-    case "tool_call_update": {
-      const payload = event.payload;
-      const idx = findToolIndex(view.items, payload.toolCallId);
-      if (idx < 0) return view; // update without a matching row: nothing to patch
-      const existing = view.items[idx];
-      if (existing.type !== "tool") return view;
-      const patched: ToolChatItem = {
-        ...existing,
-        status: payload.status ?? existing.status,
-        content: defined(payload.content) ?? existing.content,
-        rawOutput: defined(payload.rawOutput) ?? existing.rawOutput,
-        meta: defined(payload.meta) ?? existing.meta,
-      };
-      const items = [...view.items];
-      items[idx] = patched;
-      return { ...view, items };
-    }
-
-    case "plan":
-      return { ...view, plan: event.payload.entries };
-
-    case "approval_request":
-      return {
-        ...view,
-        pendingApproval: {
-          requestId: event.payload.requestId,
-          toolCallId: event.payload.toolCallId ?? null,
-          title: event.payload.title,
-          options: event.payload.options,
-        },
-      };
-
-    case "approval_response": {
-      const pending = view.pendingApproval;
-      if (!pending || pending.requestId !== event.payload.requestId) {
-        // No card was showing: the policy resolved this locally — trace row.
-        const optionId = event.payload.optionId;
-        if (event.payload.auto && optionId) {
-          return { ...view, items: [...view.items, { type: "trace", optionId, ts: event.ts }] };
-        }
-        return view;
-      }
-      return { ...view, pendingApproval: undefined };
-    }
-
-    case "run_finished": {
-      const items = closeStreamingText(view.items);
-      const next: RunView = {
-        ...view,
-        items,
-        streaming: false,
-        stopReason: event.payload.stopReason,
-        pendingApproval: undefined,
-      };
-      const suggestedCommit = suggestedCommitFromItems(items);
-      if (suggestedCommit) next.suggestedCommit = suggestedCommit;
-      const error = defined(event.payload.error);
-      return error ? { ...next, error } : next;
-    }
-
-    case "notice":
-      return {
-        ...view,
-        items: [
-          ...view.items,
-          {
-            type: "notice",
-            level: event.payload.level,
-            message: event.payload.message,
-            ts: event.ts,
-          },
-        ],
-      };
-
-    case "compaction": {
-      const payload = event.payload;
-      const compactionId = payload.compactionId ?? "default";
-      const idx = findCompactionIndex(view.items, compactionId);
-      const existing = idx >= 0 ? (view.items[idx] as CompactionChatItem) : undefined;
-      const summary = defined(payload.summaryReplace);
-      const append = defined(payload.summaryAppend);
-      const nextSummary =
-        summary !== undefined
-          ? summary
-          : append !== undefined && existing
-            ? existing.summary + append
-            : append !== undefined
-              ? append
-              : (existing?.summary ?? "");
-      const status = defined(payload.status) ?? existing?.status;
-      const item: CompactionChatItem = {
-        type: "compaction",
-        compactionId,
-        status,
-        summary: nextSummary,
-        ts: existing?.ts ?? event.ts,
-      };
-      const items = [...view.items];
-      if (idx >= 0) items[idx] = item;
-      else items.push(item);
-      return { ...view, items };
-    }
-
-    case "mode_change":
-      return { ...view, modeId: event.payload.modeId };
-
-    case "usage":
-      return { ...view, usage: event.payload.detail as UsageDetail };
-
-    case "config_options":
-      return { ...view, configOptions: event.payload.options };
-
-    // Thread-level session state: intercepted by the store before the
-    // reducer runs, so the run view itself is unchanged.
-    case "commands_update":
-    case "session_info":
-    case "file_changed":
-    case "elicitation_request":
-      return view;
-  }
+  const fold = createRunEventFold(view);
+  fold.push(event);
+  return fold.finish();
 }
 
 // ---- selectors ----
@@ -467,53 +234,6 @@ export function activeRunForThread(runs: Run[] | undefined): Run | undefined {
     if (run.status === "running" || run.status === "queued") active = run;
   }
   return active ?? runs[runs.length - 1];
-}
-
-export interface TimelineRunEntry {
-  run: Run;
-  view: RunView;
-  items: Array<{ key: string; item: ChatItem; showCaret: boolean }>;
-}
-
-/** React key: run-scoped so tool/compaction ids never collide across runs. */
-function timelineKey(runId: string, item: ChatItem, index: number): string {
-  const suffix =
-    item.type === "tool"
-      ? `tool-${item.toolCallId}`
-      : item.type === "compaction"
-        ? `comp-${item.compactionId}`
-        : `i-${index}`;
-  return `${runId}:${suffix}`;
-}
-
-/** Every run of a thread, index order, merged into one transcript. */
-export function threadTimelineItems(
-  runs: Run[] | undefined,
-  views: Record<string, RunView>,
-): Array<{ key: string; runId: string; item: ChatItem; showCaret: boolean }> {
-  if (!runs || runs.length === 0) return [];
-  const sorted = [...runs].sort((a, b) => a.idx - b.idx);
-  const entries: TimelineRunEntry[] = sorted.map((run) => {
-    const view = views[run.id] ?? emptyRunView(false);
-    return {
-      run,
-      view,
-      items: view.items.map((item, index) => ({
-        key: timelineKey(run.id, item, index),
-        item,
-        showCaret: false,
-      })),
-    };
-  });
-  const rows = entries.flatMap(({ run, items }) =>
-    items.map(({ key, item, showCaret }) => ({ key, runId: run.id, item, showCaret })),
-  );
-  const active = activeRunForThread(sorted);
-  const last = rows[rows.length - 1];
-  if (last && active && last.runId === active.id && views[active.id]?.streaming) {
-    last.showCaret = true;
-  }
-  return rows;
 }
 
 /** Human line for the usage banner: "12.3k / 200k tokens · $0.01". */
@@ -535,8 +255,6 @@ export function usageLine(usage: UsageDetail | undefined): string | null {
 interface RunsState {
   runsByThread: Record<string, Run[]>;
   viewsByRun: Record<string, RunView>;
-  /** Event ids already folded into a run view, so re-hydration never replays. */
-  appliedEvents: Record<string, Set<string>>;
   /** Slash commands the agent advertised, per thread (composer menu). */
   commandsByThread: Record<string, CommandInfo[]>;
   setElicitation: (surface: ElicitationSurface | null) => void;
@@ -553,8 +271,6 @@ interface RunsState {
   pendingUserByThread: Record<string, UserChatItem | undefined>;
   setPendingUser: (threadId: string, text: string, images: ImageInput[]) => void;
   clearPendingUser: (threadId: string) => void;
-  /** Files the agent touched via fs callbacks (Changed-files projection). */
-  filesByThread: Record<string, FileChange[]>;
   /** Currently surfaced elicitation, or null (ElicitationModal). */
   activeElicitation: ElicitationSurface | null;
   /** Later requests in arrival order; the head is promoted on answer. */
@@ -597,12 +313,109 @@ interface RunsState {
   dropThreadState: (threadId: string) => void;
 }
 
+interface TrimmedHistory {
+  runsByThread: Record<string, Run[]>;
+  viewsByRun: Record<string, RunView>;
+  commandsByThread: Record<string, CommandInfo[]>;
+  evictedThreadIds: string[];
+}
+
+/**
+ * Drops the heavy transcript of threads that are neither active, waiting, nor
+ * among the 15 most recently hydrated/opened. Queues,
+ * drafts, pending bubbles and user picks are separate maps and stay untouched;
+ * event ids and run → thread/instance ownership live in the nonreactive cache.
+ */
+function trimHistory(s: RunsState): TrimmedHistory | null {
+  if (Object.keys(s.runsByThread).length === 0) return null;
+  const keep = new Set<string>(recentThreadIdsList());
+  const selected = useThreadsStore.getState().activeThreadId;
+  if (selected) keep.add(selected);
+  for (const threadId of s.waitingThreadIds) keep.add(threadId);
+  for (const [threadId, runs] of Object.entries(s.runsByThread)) {
+    if (runs.some((run) => run.status === "running" || run.status === "queued")) {
+      keep.add(threadId);
+    }
+  }
+  if (s.activeElicitation) {
+    const threadId = ownerThreadForRun(s.activeElicitation.runId);
+    if (threadId) keep.add(threadId);
+  }
+  for (const item of s.elicitationQueue) {
+    const threadId = ownerThreadForRun(item.runId);
+    if (threadId) keep.add(threadId);
+  }
+
+  let runsByThread: Record<string, Run[]> | null = null;
+  let commandsByThread: Record<string, CommandInfo[]> | null = null;
+  const evictedRunIds: string[] = [];
+  const evictedThreadIds: string[] = [];
+  for (const threadId of Object.keys(s.runsByThread)) {
+    if (keep.has(threadId)) continue;
+    const runs = s.runsByThread[threadId];
+    if (!runs) continue;
+    runsByThread ??= { ...s.runsByThread };
+    delete runsByThread[threadId];
+    if (threadId in s.commandsByThread) {
+      commandsByThread ??= { ...s.commandsByThread };
+      delete commandsByThread[threadId];
+    }
+    evictedThreadIds.push(threadId);
+    for (const run of runs) evictedRunIds.push(run.id);
+  }
+  if (evictedThreadIds.length === 0) return null;
+
+  let viewsByRun: Record<string, RunView> | null = null;
+  for (const runId of evictedRunIds) {
+    if (runId in s.viewsByRun) {
+      viewsByRun ??= { ...s.viewsByRun };
+      delete viewsByRun[runId];
+    }
+    evictRun(runId);
+  }
+  return {
+    runsByThread: runsByThread ?? s.runsByThread,
+    viewsByRun: viewsByRun ?? s.viewsByRun,
+    commandsByThread: commandsByThread ?? s.commandsByThread,
+    evictedThreadIds,
+  };
+}
+
+/** Applies the cache limit to a pending store patch and reports evicted threads. */
+function withTrim(
+  s: RunsState,
+  patch: Partial<RunsState>,
+): { patch: Partial<RunsState>; evicted: string[] } {
+  const trimmed = trimHistory({ ...s, ...patch });
+  if (!trimmed) return { patch, evicted: [] };
+  return {
+    patch: {
+      ...patch,
+      runsByThread: trimmed.runsByThread,
+      viewsByRun: trimmed.viewsByRun,
+      commandsByThread: trimmed.commandsByThread,
+    },
+    evicted: trimmed.evictedThreadIds,
+  };
+}
+
+/** A terminal record still needs the stale-snapshot close (single item pass). */
+function finalizeTerminalView(view: RunView, run: Run): RunView {
+  let next = view;
+  if (next.streaming || next.pendingApproval !== undefined) {
+    next = { ...next, streaming: false, pendingApproval: undefined };
+  }
+  const items = closeStreamingText(next.items);
+  if (items !== next.items) next = { ...next, items };
+  if (!next.stopReason && run.stopReason) next = { ...next, stopReason: run.stopReason };
+  if (!next.error && run.error) next = { ...next, error: run.error };
+  return next;
+}
+
 export const useRunsStore = create<RunsState>((set, get) => ({
   runsByThread: {},
   viewsByRun: {},
-  appliedEvents: {},
   commandsByThread: {},
-  filesByThread: {},
   queueByThread: {},
   queueEpochByThread: {},
   cancellingByRun: {},
@@ -613,21 +426,16 @@ export const useRunsStore = create<RunsState>((set, get) => ({
   desiredModeByThread: {},
   desiredConfigByThread: {},
 
-  runThreadId: (runId) => {
-    for (const [threadId, runs] of Object.entries(get().runsByThread)) {
-      if (runs.some((r) => r.id === runId)) return threadId;
-    }
-    return null;
-  },
+  runThreadId: (runId) => threadIdForRun(get(), runId) ?? null,
 
   dropThreadState: (threadId) =>
     set((s) => {
       const runIds = new Set((s.runsByThread[threadId] ?? []).map((r) => r.id));
+      for (const runId of runIds) resetAppliedEvents(runId);
+      forgetThreadRuns(threadId);
+      forgetRecentThread(threadId);
       const viewsByRun = Object.fromEntries(
         Object.entries(s.viewsByRun).filter(([id]) => !runIds.has(id)),
-      );
-      const appliedEvents = Object.fromEntries(
-        Object.entries(s.appliedEvents).filter(([id]) => !runIds.has(id)),
       );
       const runsByThread = { ...s.runsByThread };
       delete runsByThread[threadId];
@@ -639,8 +447,6 @@ export const useRunsStore = create<RunsState>((set, get) => ({
       delete desiredConfigByThread[threadId];
       const commandsByThread = { ...s.commandsByThread };
       delete commandsByThread[threadId];
-      const filesByThread = { ...s.filesByThread };
-      delete filesByThread[threadId];
       const pendingUserByThread = { ...s.pendingUserByThread };
       delete pendingUserByThread[threadId];
       const cancellingByRun = Object.fromEntries(
@@ -662,12 +468,10 @@ export const useRunsStore = create<RunsState>((set, get) => ({
       return {
         runsByThread,
         viewsByRun,
-        appliedEvents,
         queueByThread,
         desiredModeByThread,
         desiredConfigByThread,
         commandsByThread,
-        filesByThread,
         pendingUserByThread,
         cancellingByRun,
         activeElicitation,
@@ -683,9 +487,14 @@ export const useRunsStore = create<RunsState>((set, get) => ({
       const nextRuns = exists
         ? runs.map((r) => (r.id === run.id ? run : r))
         : [...runs, run].sort((a, b) => a.idx - b.idx);
+      markRunOwned(run.id, run.threadId, run.instanceId);
+      touchRecentThread(run.threadId);
       const viewsByRun = { ...s.viewsByRun };
-      if (!exists && !(run.id in viewsByRun)) {
-        viewsByRun[run.id] = emptyRunView(run.status === "running" || run.status === "queued");
+      if (!(run.id in viewsByRun)) {
+        resetAppliedEvents(run.id);
+        const view = emptyRunView(run.status === "running" || run.status === "queued");
+        viewsByRun[run.id] = view;
+        bindAppliedView(run.id, view);
       }
       // The real run exists now; the optimistic bubble is replaced by its
       // user_message event (which arrives right after run:started).
@@ -731,7 +540,8 @@ export const useRunsStore = create<RunsState>((set, get) => ({
     desiredMode,
     desiredConfig,
     queueEpochAtStart,
-  ) =>
+  ) => {
+    let evictedThreads: string[] = [];
     set((s) => {
       // Merge, don't replace: a threads_get snapshot taken before a local
       // runs_dispatch resolved may lack the run that is already streaming.
@@ -766,20 +576,23 @@ export const useRunsStore = create<RunsState>((set, get) => ({
       const sorted = records.sort((a, b) => a.idx - b.idx);
       // One pass over the event log instead of a filter per run: 500 runs x
       // 10k events used to be O(R*E) on every open.
-      const eventsByRun = new Map<string, typeof events>();
+      const eventsByRun = new Map<string, AppEvent[]>();
       for (const event of events) {
         const bucket = eventsByRun.get(event.runId);
         if (bucket) bucket.push(event);
         else eventsByRun.set(event.runId, [event]);
       }
       for (const bucket of eventsByRun.values()) bucket.sort((a, b) => a.seq - b.seq);
+      touchRecentThread(threadId);
       const viewsByRun = { ...s.viewsByRun };
-      const appliedEvents = { ...s.appliedEvents };
       for (const run of sorted) {
+        markRunOwned(run.id, threadId, run.instanceId);
+        const prior = viewsByRun[run.id];
+        // A different published view (evicted transcript, restored fixture)
+        // starts a fresh replay; ids bound to the old view must not apply.
+        const applied = appliedEventsForView(run.id, prior);
         const runEvents = eventsByRun.get(run.id) ?? [];
-        let view =
-          viewsByRun[run.id] ?? emptyRunView(run.status === "running" || run.status === "queued");
-        const applied = new Set(appliedEvents[run.id] ?? []);
+        let view = prior ?? emptyRunView(run.status === "running" || run.status === "queued");
         // A compacted snapshot supersedes the live prefix: replay this run from
         // scratch so a partially delivered stream cannot duplicate its text.
         // An older response never replaces a newer replay.
@@ -789,72 +602,40 @@ export const useRunsStore = create<RunsState>((set, get) => ({
           (view.hydratedThroughSeq === undefined || compactedThrough > view.hydratedThroughSeq)
         ) {
           view = emptyRunView(false);
-          for (const e of runEvents) {
-            view = applyRunEvent(view, e);
-            applied.add(e.id);
+          const fold = createRunEventFold(view);
+          for (const event of runEvents) {
+            fold.push(event);
+            applied.add(event.id);
           }
-          view = { ...view, hydratedThroughSeq: compactedThrough };
+          view = { ...fold.finish(), hydratedThroughSeq: compactedThrough };
         }
-        for (const e of runEvents) {
-          if (applied.has(e.id)) continue;
-          if (isCoveredDelta(view, e)) {
-            applied.add(e.id);
+        let fold: RunEventFold | null = null;
+        for (const event of runEvents) {
+          if (applied.has(event.id)) continue;
+          if (isCoveredDelta(view, event)) {
+            applied.add(event.id);
             continue;
           }
-          view = applyRunEvent(view, e);
-          applied.add(e.id);
+          fold ??= createRunEventFold(view);
+          fold.push(event);
+          applied.add(event.id);
         }
-        appliedEvents[run.id] = applied;
+        if (fold) view = fold.finish();
         if (run.status !== "running" && run.status !== "queued") {
-          view = {
-            ...view,
-            items: closeStreamingText(view.items),
-            streaming: false,
-            pendingApproval: undefined,
-          };
-          if (!view.stopReason && run.stopReason) view = { ...view, stopReason: run.stopReason };
-          if (!view.error && run.error) view = { ...view, error: run.error };
+          view = finalizeTerminalView(view, run);
         }
         viewsByRun[run.id] = view;
+        bindAppliedView(run.id, view);
       }
       // Thread-level session state replays from the transcript too.
       let commands = s.commandsByThread[threadId];
-      const files: FileChange[] = [];
-      for (const e of events) {
-        if (e.kind === "commands_update") commands = e.payload.commands;
-        if (e.kind === "file_changed") {
-          const i = files.findIndex((f) => f.path === e.payload.path);
-          const change: FileChange = {
-            runId: e.runId,
-            path: e.payload.path,
-            diff: e.payload.diff,
-            added: e.payload.added,
-            removed: e.payload.removed,
-          };
-          if (i >= 0) files[i] = change;
-          else files.push(change);
-        }
-      }
-      // A threads_get snapshot can be older than the live stream (C10): keep
-      // changes it does not know yet. Runs are ordered by idx, so a later run
-      // wins; for the same run the snapshot stays authoritative.
-      const runOrder = new Map(sorted.map((r, i) => [r.id, i]));
-      for (const live of s.filesByThread[threadId] ?? []) {
-        const i = files.findIndex((f) => f.path === live.path);
-        if (i < 0) {
-          files.push(live);
-          continue;
-        }
-        const liveOrder = runOrder.get(live.runId);
-        if (liveOrder !== undefined && liveOrder > (runOrder.get(files[i].runId) ?? -1)) {
-          files[i] = live;
-        }
+      for (const event of events) {
+        if (event.kind === "commands_update") commands = event.payload.commands;
       }
       const runsByThread = { ...s.runsByThread, [threadId]: sorted };
-      return {
+      const patch: Partial<RunsState> = {
         runsByThread,
         viewsByRun,
-        appliedEvents,
         waitingThreadIds: syncWaitingThreads(
           s.waitingThreadIds,
           { runsByThread, viewsByRun, activeElicitation: s.activeElicitation },
@@ -864,7 +645,6 @@ export const useRunsStore = create<RunsState>((set, get) => ({
           commands !== undefined
             ? { ...s.commandsByThread, [threadId]: commands }
             : s.commandsByThread,
-        filesByThread: { ...s.filesByThread, [threadId]: files },
         // A live queue:update that arrived after the request started wins over
         // the older snapshot (it may already reflect a removed item).
         queueByThread: {
@@ -884,33 +664,83 @@ export const useRunsStore = create<RunsState>((set, get) => ({
             ? { ...s.desiredConfigByThread, [threadId]: desiredConfig }
             : s.desiredConfigByThread,
       };
-    }),
+      const trimmed = withTrim(s, patch);
+      evictedThreads = trimmed.evicted;
+      return trimmed.patch;
+    });
+    for (const threadId of evictedThreads) {
+      useGitStore.getState().evictThreadPatches(threadId);
+    }
+  },
 
-  receiveRunEventsBatch: (runId, events) =>
+  receiveRunEventsBatch: (runId, events) => {
+    if (events.length === 0) return;
+    let evictedThreads: string[] = [];
     set((s) => {
-      if (events.length === 0) return s;
       const threadId = threadIdForRun(s, runId);
-      let view = s.viewsByRun[runId] ?? emptyRunView(true);
+      const priorView = s.viewsByRun[runId];
+      // Ownership without a view means the transcript was evicted: late events
+      // must not resurrect it, but terminal/queue side effects still land.
+      const cold = priorView === undefined && isRunEvicted(runId);
+      let applied: Set<string> | null = null;
+      const appliedIds = (): Set<string> => {
+        applied ??= appliedEventsForView(runId, priorView);
+        return applied;
+      };
+
+      let view = priorView;
+      let fold: RunEventFold | null = null;
+      let viewsByRun = s.viewsByRun;
       let runsByThread = s.runsByThread;
       let commandsByThread = s.commandsByThread;
-      let filesByThread = s.filesByThread;
       let activeElicitation = s.activeElicitation;
       let elicitationQueue = s.elicitationQueue;
-      let applied: Set<string> | null = null;
-      let viewChanged = false;
       let cancellingByRun = s.cancellingByRun;
       let cancellingChanged = false;
+      let settled = false;
+
+      const settleRun = (event: Extract<AppEvent, { kind: "run_finished" }>): void => {
+        const status =
+          event.payload.stopReason === "cancelled"
+            ? "cancelled"
+            : event.payload.stopReason === "failed"
+              ? "failed"
+              : "finished";
+        runsByThread = mapRunRecord(runsByThread, runId, (r) => ({
+          ...r,
+          status,
+          stopReason: event.payload.stopReason,
+          error: event.payload.error ?? r.error,
+        }));
+        // An unanswered question dies with its run; keeping it would only let
+        // the user answer into approval.expired.
+        const remaining = elicitationQueue.filter((item) => item.runId !== runId);
+        elicitationQueue =
+          remaining.length === elicitationQueue.length ? elicitationQueue : remaining;
+        if (activeElicitation?.runId === runId) {
+          const [next, ...rest] = remaining;
+          activeElicitation = next ?? null;
+          elicitationQueue = rest;
+        }
+      };
+
       for (const event of events) {
-        if (event.kind === "run_finished" && cancellingByRun[runId]) {
-          const { [runId]: _cleared, ...rest } = cancellingByRun;
-          void _cleared;
-          cancellingByRun = rest;
-          cancellingChanged = true;
+        if (event.kind === "run_finished") {
+          settled = true;
+          if (cancellingByRun[runId]) {
+            const { [runId]: _cleared, ...rest } = cancellingByRun;
+            void _cleared;
+            cancellingByRun = rest;
+            cancellingChanged = true;
+          }
         }
         // Thread-level session state: slash commands and agent-chosen titles.
         if (event.kind === "commands_update") {
-          if (!threadId) continue;
-          commandsByThread = { ...commandsByThread, [threadId]: event.payload.commands };
+          // An evicted transcript must not regrow its heavy command list; a
+          // reopen replays it from the transcript.
+          if (threadId && s.runsByThread[threadId]) {
+            commandsByThread = { ...commandsByThread, [threadId]: event.payload.commands };
+          }
           continue;
         }
         if (event.kind === "session_info") {
@@ -923,36 +753,7 @@ export const useRunsStore = create<RunsState>((set, get) => ({
           continue;
         }
         if (event.kind === "file_changed") {
-          const seenFiles: Set<string> | undefined = applied ?? s.appliedEvents[runId];
-          if (!threadId || seenFiles?.has(event.id)) continue;
-          applied ??= new Set(seenFiles ?? []);
-          applied.add(event.id);
-          const existing = filesByThread[threadId] ?? [];
-          const index = existing.findIndex((f) => f.path === event.payload.path);
-          const change: FileChange = {
-            runId,
-            path: event.payload.path,
-            diff: event.payload.diff,
-            added: event.payload.added,
-            removed: event.payload.removed,
-          };
-          const prev = index >= 0 ? existing[index] : undefined;
-          if (
-            prev &&
-            prev.runId === change.runId &&
-            prev.diff === change.diff &&
-            prev.added === change.added &&
-            prev.removed === change.removed
-          ) {
-            continue;
-          }
-          filesByThread = {
-            ...filesByThread,
-            [threadId]:
-              index >= 0
-                ? existing.map((f, i) => (i === index ? change : f))
-                : [...existing, change],
-          };
+          // The Git lane refreshes on its own; the body is never retained here.
           continue;
         }
         if (event.kind === "elicitation_request") {
@@ -970,48 +771,37 @@ export const useRunsStore = create<RunsState>((set, get) => ({
           };
           continue;
         }
-        const seen: Set<string> | undefined = applied ?? s.appliedEvents[runId];
-        if (seen?.has(event.id)) continue;
-        applied ??= new Set(seen ?? []);
-        if (isCoveredDelta(view, event)) {
-          applied.add(event.id);
+        if (cold) {
+          if (event.kind === "run_finished") settleRun(event);
           continue;
         }
-        view = applyRunEvent(view, event);
-        applied.add(event.id);
-        viewChanged = true;
-        // Keep the run record's status live: run_finished arrives as an event
-        // before any threads_get refresh, and the composer reads record status.
-        if (event.kind === "run_finished") {
-          const status =
-            event.payload.stopReason === "cancelled"
-              ? "cancelled"
-              : event.payload.stopReason === "failed"
-                ? "failed"
-                : "finished";
-          runsByThread = mapRunRecord(runsByThread, runId, (r) => ({
-            ...r,
-            status,
-            stopReason: event.payload.stopReason,
-            error: event.payload.error ?? r.error,
-          }));
-          // An unanswered question dies with its run; keeping it would only
-          // let the user answer into approval.expired.
-          elicitationQueue = elicitationQueue.filter((item) => item.runId !== runId);
-          if (activeElicitation?.runId === runId) {
-            const [next, ...rest] = elicitationQueue;
-            activeElicitation = next ?? null;
-            elicitationQueue = rest;
-          }
+        const seen = appliedIds();
+        if (seen.has(event.id)) continue;
+        if (view && isCoveredDelta(view, event)) {
+          seen.add(event.id);
+          continue;
         }
+        fold ??= createRunEventFold(view ?? emptyRunView(true));
+        fold.push(event);
+        seen.add(event.id);
+        if (event.kind === "run_finished") settleRun(event);
       }
-      const viewsByRun = viewChanged ? { ...s.viewsByRun, [runId]: view } : s.viewsByRun;
+
+      if (fold) {
+        const folded = fold.finish();
+        if (folded !== priorView) {
+          viewsByRun = { ...viewsByRun, [runId]: folded };
+          view = folded;
+        }
+        // Even a no-op fold published this view; tie its fresh ids to it.
+        bindAppliedView(runId, view ?? folded);
+      }
       // Only an approval appearing/disappearing or a different active
       // elicitation run can change which threads are waiting. Text, command,
       // file and same-run elicitation batches must not scan runs or replace
       // the set (identity is what keeps the sidebar quiet while streaming).
       const approvalChanged =
-        Boolean(s.viewsByRun[runId]?.pendingApproval) !== Boolean(view.pendingApproval);
+        Boolean(priorView?.pendingApproval) !== Boolean(view?.pendingApproval);
       const elicitationChanged = activeElicitation?.runId !== s.activeElicitation?.runId;
       let waitingThreadIds = s.waitingThreadIds;
       if (approvalChanged || elicitationChanged) {
@@ -1029,29 +819,28 @@ export const useRunsStore = create<RunsState>((set, get) => ({
           [threadId, previousElicitationThreadId, nextElicitationThreadId],
         );
       }
-      if (
-        !viewChanged &&
-        !cancellingChanged &&
-        filesByThread === s.filesByThread &&
-        activeElicitation === s.activeElicitation &&
-        elicitationQueue === s.elicitationQueue &&
-        commandsByThread === s.commandsByThread &&
-        waitingThreadIds === s.waitingThreadIds
-      ) {
-        return s;
+
+      const patch: Partial<RunsState> = {};
+      if (runsByThread !== s.runsByThread) patch.runsByThread = runsByThread;
+      if (viewsByRun !== s.viewsByRun) patch.viewsByRun = viewsByRun;
+      if (commandsByThread !== s.commandsByThread) patch.commandsByThread = commandsByThread;
+      if (activeElicitation !== s.activeElicitation) patch.activeElicitation = activeElicitation;
+      if (elicitationQueue !== s.elicitationQueue) patch.elicitationQueue = elicitationQueue;
+      if (waitingThreadIds !== s.waitingThreadIds) patch.waitingThreadIds = waitingThreadIds;
+      if (cancellingChanged) patch.cancellingByRun = cancellingByRun;
+      if (settled) {
+        const trimmed = withTrim(s, patch);
+        evictedThreads = trimmed.evicted;
+        if (trimmed.evicted.length > 0) {
+          Object.assign(patch, trimmed.patch);
+        }
       }
-      return {
-        runsByThread,
-        viewsByRun,
-        appliedEvents: applied ? { ...s.appliedEvents, [runId]: applied } : s.appliedEvents,
-        commandsByThread,
-        filesByThread,
-        activeElicitation,
-        elicitationQueue,
-        waitingThreadIds,
-        ...(cancellingChanged ? { cancellingByRun } : {}),
-      };
-    }),
+      return Object.keys(patch).length > 0 ? patch : s;
+    });
+    for (const threadId of evictedThreads) {
+      useGitStore.getState().evictThreadPatches(threadId);
+    }
+  },
 
   receiveRunEvent: (runId, event) => get().receiveRunEventsBatch(runId, [event]),
   markCancelling: (runId) =>
@@ -1209,7 +998,7 @@ function threadIdForRun(
   for (const [threadId, runs] of Object.entries(s.runsByThread)) {
     if (runs.some((r) => r.id === runId)) return threadId;
   }
-  return undefined;
+  return ownerThreadForRun(runId);
 }
 
 /** Patches one run record in place (immutably) across all threads. */

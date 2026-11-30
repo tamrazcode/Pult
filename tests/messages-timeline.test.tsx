@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { Profiler } from "react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type * as IpcModule from "../src/lib/ipc";
 import type { AppEvent, Run } from "../src/lib/types";
@@ -65,6 +66,27 @@ const deltaEvent = (runId: string, seq: number, text: string): AppEvent => ({
   payload: { delta: text },
 });
 
+it("keeps the foreground timeline unchanged when a background thread streams", async () => {
+  const store = useRunsStore.getState();
+  store.registerRun(run("foreground", "finished", 0));
+  store.receiveRunEvent("foreground", deltaEvent("foreground", 0, "Foreground answer"));
+  store.registerRun({ ...run("background", "running", 0), threadId: "elsewhere" });
+  const onRender = vi.fn();
+  await act(async () => {
+    render(
+      <Profiler id="foreground-thread" onRender={onRender}>
+        <MessagesTimeline threadId="th" />
+      </Profiler>,
+    );
+  });
+  expect(screen.getByText("Foreground answer")).toBeInTheDocument();
+  onRender.mockClear();
+
+  act(() => store.receiveRunEvent("background", deltaEvent("background", 0, "Other answer")));
+
+  expect(onRender).not.toHaveBeenCalled();
+});
+
 beforeEach(() => {
   markdownRenderCounts.clear();
   runsCancel.mockReset().mockResolvedValue(undefined);
@@ -75,7 +97,6 @@ beforeEach(() => {
   useRunsStore.setState({
     runsByThread: {},
     viewsByRun: {},
-    appliedEvents: {},
     commandsByThread: {},
     queueByThread: {},
     pendingUserByThread: {},

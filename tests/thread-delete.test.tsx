@@ -132,7 +132,6 @@ describe("Sidebar dirty worktree delete confirmation", () => {
     useRunsStore.setState({
       runsByThread: {},
       viewsByRun: {},
-      appliedEvents: {},
       commandsByThread: {},
       queueByThread: {},
       activeElicitation: null,

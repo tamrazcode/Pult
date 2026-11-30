@@ -73,7 +73,6 @@ describe("Subagent thread view", () => {
     useRunsStore.setState({
       runsByThread: {},
       viewsByRun: {},
-      appliedEvents: {},
       commandsByThread: {},
       queueByThread: {},
       pendingUserByThread: {},

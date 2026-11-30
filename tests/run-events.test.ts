@@ -182,6 +182,31 @@ describe("runEvents subscriptions", () => {
     return { useUiStore, useRunsStore, useThreadsStore };
   }
 
+  it("refreshes Git on a file change without retaining the event's patch", async () => {
+    const { useRunsStore } = await setup();
+    const { useGitStore } = await import("../src/stores/git");
+    const refresh = vi.spyOn(useGitStore.getState(), "refresh").mockResolvedValue(undefined);
+    const before = useRunsStore.getState();
+
+    ipcMocks.handlers.onRunEvents!({
+      runId: "run-1",
+      events: [
+        {
+          id: "file-event",
+          runId: "run-1",
+          seq: 1,
+          ts: 1001,
+          kind: "file_changed",
+          payload: { path: "src/file.ts", diff: "@@ patch", added: 1, removed: 0 },
+        },
+      ],
+    });
+    expect(useRunsStore.getState()).toBe(before);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(refresh).toHaveBeenCalledWith("thread-1");
+    refresh.mockRestore();
+  });
+
   it("patches instance configOptions in memory on config_options without calling providersInstancesList", async () => {
     const { useUiStore } = await setup();
     const nextOptions: SessionConfigOption[] = [
@@ -242,6 +267,50 @@ describe("runEvents subscriptions", () => {
 
     expect(useUiStore.getState().instances[0].configOptions).toEqual(nextOptions);
     expect(ipcMocks.providersInstancesList).toHaveBeenCalledTimes(0);
+  });
+
+  it("keeps the last provider options when a background run finishes outside the history cache", async () => {
+    const { useRunsStore, useUiStore } = await setup();
+    const options: SessionConfigOption[] = [
+      { type: "select", id: "model", name: "Model", currentValue: "next", options: [] },
+    ];
+    for (let index = 0; index < 16; index += 1) {
+      const threadId = `visited-${index}`;
+      useRunsStore
+        .getState()
+        .hydrateThread(
+          threadId,
+          [{ ...makeRun(), id: `cached-${index}`, threadId, status: "finished" }],
+          [],
+          [],
+          null,
+        );
+    }
+
+    ipcMocks.handlers.onRunEvents!({
+      runId: "run-1",
+      events: [
+        {
+          id: "last-config",
+          runId: "run-1",
+          seq: 1,
+          ts: 1001,
+          kind: "config_options",
+          payload: { options },
+        },
+        {
+          id: "finished",
+          runId: "run-1",
+          seq: 2,
+          ts: 1002,
+          kind: "run_finished",
+          payload: { stopReason: "end_turn" },
+        },
+      ],
+    });
+
+    expect(useRunsStore.getState().runsByThread["thread-1"]).toBeUndefined();
+    expect(useUiStore.getState().instances[0].configOptions).toEqual(options);
   });
 
   it("updates run record status on run_finished without calling providersInstancesList", async () => {

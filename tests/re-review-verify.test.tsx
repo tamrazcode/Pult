@@ -143,7 +143,6 @@ describe("86ef050 verification", () => {
     useRunsStore.setState({
       runsByThread: {},
       viewsByRun: {},
-      appliedEvents: {},
       commandsByThread: {},
       queueByThread: {},
       desiredModeByThread: {},

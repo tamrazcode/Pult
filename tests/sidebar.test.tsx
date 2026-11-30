@@ -391,7 +391,6 @@ describe("Sidebar", () => {
     useRunsStore.setState({
       runsByThread: {},
       viewsByRun: {},
-      appliedEvents: {},
       commandsByThread: {},
       queueByThread: {},
       activeElicitation: null,

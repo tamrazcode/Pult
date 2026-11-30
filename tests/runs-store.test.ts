@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { activeRunForThread, threadTimelineItems, useRunsStore } from "../src/stores/runs";
 import { useThreadsStore } from "../src/stores/threads";
 import type { AppEvent, Run } from "../src/lib/types";
@@ -17,10 +17,8 @@ describe("runs store", () => {
     useRunsStore.setState({
       runsByThread: {},
       viewsByRun: {},
-      appliedEvents: {},
       commandsByThread: {},
       queueByThread: {},
-      filesByThread: {},
       activeElicitation: null,
       elicitationQueue: [],
       waitingThreadIds: new Set(),
@@ -34,6 +32,186 @@ describe("runs store", () => {
     expect(runs.map((r) => r.id)).toEqual(["r1", "r2"]);
     expect(useRunsStore.getState().viewsByRun["r2"].streaming).toBe(true);
     expect(useRunsStore.getState().viewsByRun["r1"].streaming).toBe(false);
+  });
+
+  it("hydrates a large tool history without a row search for each update", () => {
+    const count = 5_000;
+    const events: AppEvent[] = Array.from({ length: count * 2 }, (_, seq) => {
+      const toolCallId = `tool-${seq % count}`;
+      const stamp = { id: `event-${seq}`, runId: "tool-run", seq, ts: seq };
+      return seq < count
+        ? {
+            ...stamp,
+            kind: "tool_call",
+            payload: { toolCallId, title: "Read", kind: "read", status: "running", locations: [] },
+          }
+        : { ...stamp, kind: "tool_call_update", payload: { toolCallId, status: "completed" } };
+    });
+    const findIndex = vi.spyOn(Array.prototype, "findIndex");
+    try {
+      useRunsStore
+        .getState()
+        .hydrateThread(
+          "tool-history",
+          [run("tool-run", "tool-history", "finished")],
+          events,
+          [],
+          null,
+        );
+      expect(findIndex.mock.calls.length).toBeLessThan(100);
+    } finally {
+      findIndex.mockRestore();
+    }
+
+    const items = useRunsStore.getState().viewsByRun["tool-run"].items;
+    expect(items).toHaveLength(count);
+    expect(items.every((item) => item.type === "tool" && item.status === "completed")).toBe(true);
+  });
+
+  it("keeps the previous run view immutable across a live batch", () => {
+    const store = useRunsStore.getState();
+    store.registerRun(run("folded", "th", "running"));
+    store.receiveRunEvent("folded", {
+      id: "tool",
+      runId: "folded",
+      seq: 0,
+      ts: 0,
+      kind: "tool_call",
+      payload: {
+        toolCallId: "reading",
+        title: "Read",
+        kind: "read",
+        status: "running",
+        locations: [],
+      },
+    });
+    const previous = useRunsStore.getState().viewsByRun.folded;
+    for (const item of previous.items) Object.freeze(item);
+    Object.freeze(previous.items);
+    Object.freeze(previous);
+
+    store.receiveRunEventsBatch("folded", [
+      {
+        id: "update",
+        runId: "folded",
+        seq: 1,
+        ts: 1,
+        kind: "tool_call_update",
+        payload: { toolCallId: "reading", status: "completed" },
+      },
+      {
+        id: "answer",
+        runId: "folded",
+        seq: 2,
+        ts: 2,
+        kind: "agent_message_delta",
+        payload: { delta: "Done" },
+      },
+    ]);
+
+    expect(previous.items).toMatchObject([{ type: "tool", status: "running" }]);
+    expect(useRunsStore.getState().viewsByRun.folded.items).toMatchObject([
+      { type: "tool", status: "completed" },
+      { type: "assistant", text: "Done" },
+    ]);
+  });
+
+  it("reuses transcript rows of finished runs when the active run changes", () => {
+    const store = useRunsStore.getState();
+    store.registerRun(run("done", "th", "finished"));
+    store.registerRun(run("stream", "th", "running", 1));
+    const append = (runId: string, seq: number, delta: string) =>
+      store.receiveRunEvent(runId, {
+        id: `${runId}-${seq}`,
+        runId,
+        seq,
+        ts: seq,
+        kind: "agent_message_delta",
+        payload: { delta },
+      });
+    append("done", 0, "Previous");
+    append("stream", 0, "Current");
+    const rows = () => {
+      const state = useRunsStore.getState();
+      return threadTimelineItems(state.runsByThread.th, state.viewsByRun);
+    };
+    const first = rows();
+    append("stream", 1, " turn");
+    const second = rows();
+
+    expect(second[0]).toBe(first[0]);
+    expect(second[1]).toMatchObject({ item: { text: "Current turn" }, showCaret: true });
+    expect(first[1]).toMatchObject({ item: { text: "Current" }, showCaret: true });
+  });
+
+  it("deduplicates single live batches without iterating prior event ids", () => {
+    const store = useRunsStore.getState();
+    store.registerRun(run("live-run", "live", "running"));
+    const iterator = vi.spyOn(Set.prototype, Symbol.iterator);
+    try {
+      for (let seq = 0; seq < 2_000; seq += 1) {
+        const event: AppEvent = {
+          id: `delta-${seq}`,
+          runId: "live-run",
+          seq,
+          ts: seq,
+          kind: "agent_message_delta",
+          payload: { delta: "a" },
+        };
+        store.receiveRunEvent(event.runId, event);
+        store.receiveRunEvent(event.runId, event);
+      }
+      expect(iterator.mock.calls.length).toBeLessThan(100);
+    } finally {
+      iterator.mockRestore();
+    }
+    expect(useRunsStore.getState().viewsByRun["live-run"].items).toMatchObject([
+      { type: "assistant", text: "a".repeat(2_000) },
+    ]);
+  });
+
+  it("evicts old history and keeps background runs and unsent thread state", () => {
+    const store = useRunsStore.getState();
+    const old = run("cached-old", "old-thread", "finished");
+    const message: AppEvent = {
+      id: "recoverable",
+      runId: old.id,
+      seq: 0,
+      ts: 0,
+      kind: "agent_message_delta",
+      payload: { delta: "Persisted answer" },
+    };
+    store.registerRun(run("in-flight", "background", "running"));
+    store.hydrateThread(old.threadId, [old], [message], [], null);
+    store.setPendingUser(old.threadId, "Unsent", []);
+    store.setDesiredMode(old.threadId, "review");
+
+    for (let index = 0; index < 19; index += 1) {
+      const threadId = `visited-${index}`;
+      store.hydrateThread(
+        threadId,
+        [run(`visit-run-${index}`, threadId, "finished")],
+        [],
+        [],
+        null,
+      );
+    }
+
+    const state = useRunsStore.getState();
+    expect(state.runsByThread[old.threadId]).toBeUndefined();
+    expect(state.viewsByRun[old.id]).toBeUndefined();
+    expect(state.viewsByRun["in-flight"]).toBeDefined();
+    expect(state.runsByThread["visited-18"]).toBeDefined();
+    expect(state.pendingUserByThread[old.threadId]?.text).toBe("Unsent");
+    expect(state.desiredModeByThread[old.threadId]).toBe("review");
+    expect(state.runThreadId(old.id)).toBe(old.threadId);
+
+    store.receiveRunEvent(old.id, message);
+    expect(useRunsStore.getState().viewsByRun[old.id]).toBeUndefined();
+    store.hydrateThread(old.threadId, [old], [message], [], null);
+    expect(useRunsStore.getState().viewsByRun[old.id].items).toMatchObject([
+      { type: "assistant", text: "Persisted answer" },
+    ]);
   });
 
   it("indexes early approvals once their run is registered and removes resolved waits", () => {
@@ -555,7 +733,6 @@ describe("runs store", () => {
     useRunsStore.setState({
       runsByThread: {},
       viewsByRun: {},
-      appliedEvents: {},
       commandsByThread: {},
       queueByThread: {},
     });
@@ -767,7 +944,6 @@ describe("runs store", () => {
         text: "x".repeat(eventsPerRun - 2),
         streaming: false,
       });
-      expect(state.appliedEvents[runId]?.size).toBe(eventsPerRun);
     }
   });
 
@@ -789,60 +965,6 @@ describe("runs store", () => {
 
     expect(useRunsStore.getState().cancellingByRun["r-cancel"]).toBeUndefined();
     expect(useRunsStore.getState().runsByThread["th"][0].status).toBe("cancelled");
-  });
-
-  it("upserts file_changed into filesByThread from the live batch", () => {
-    useRunsStore.getState().registerRun(run("r1", "th", "running", 0));
-    useRunsStore.getState().receiveRunEventsBatch("r1", [
-      {
-        id: "r1-0",
-        runId: "r1",
-        seq: 0,
-        ts: 1,
-        kind: "file_changed",
-        payload: { path: "src/a.ts", diff: "@@ one", added: 1, removed: 0 },
-      },
-    ]);
-    expect(useRunsStore.getState().filesByThread["th"]).toEqual([
-      { runId: "r1", path: "src/a.ts", diff: "@@ one", added: 1, removed: 0 },
-    ]);
-
-    // A second change to the same path replaces the row in place.
-    useRunsStore.getState().receiveRunEventsBatch("r1", [
-      {
-        id: "r1-1",
-        runId: "r1",
-        seq: 1,
-        ts: 2,
-        kind: "file_changed",
-        payload: { path: "src/a.ts", diff: "@@ two", added: 2, removed: 1 },
-      },
-      {
-        id: "r1-2",
-        runId: "r1",
-        seq: 2,
-        ts: 3,
-        kind: "file_changed",
-        payload: { path: "src/b.ts", diff: "@@ new", added: 4, removed: 0 },
-      },
-    ]);
-    const files = useRunsStore.getState().filesByThread["th"];
-    expect(files.map((f) => f.path)).toEqual(["src/a.ts", "src/b.ts"]);
-    expect(files[0]).toMatchObject({ diff: "@@ two", added: 2, removed: 1 });
-
-    // A replayed batch leaves the state object untouched (no re-render).
-    const before = useRunsStore.getState().filesByThread;
-    useRunsStore.getState().receiveRunEventsBatch("r1", [
-      {
-        id: "r1-2",
-        runId: "r1",
-        seq: 2,
-        ts: 3,
-        kind: "file_changed",
-        payload: { path: "src/b.ts", diff: "@@ new", added: 4, removed: 0 },
-      },
-    ]);
-    expect(useRunsStore.getState().filesByThread).toBe(before);
   });
 
   it("ignores session_info titles that are only the injected prompt preamble", () => {
@@ -934,69 +1056,6 @@ describe("runs store", () => {
       .getState()
       .receiveRunEventsBatch("r1", [{ ...withId, id: "r1-2", seq: 2 } as AppEvent]);
     expect(useRunsStore.getState().activeElicitation).toBe(shown);
-  });
-
-  it("keeps live file_changed rows that a stale threads_get snapshot lacks", () => {
-    useRunsStore.getState().registerRun(run("r1", "th", "running", 0));
-    useRunsStore.getState().receiveRunEvent("r1", {
-      id: "r1-9",
-      runId: "r1",
-      seq: 9,
-      ts: 9,
-      kind: "file_changed",
-      payload: { path: "src/live.ts", diff: "@@ live", added: 3, removed: 0 },
-    });
-
-    // The snapshot was read before that event was persisted.
-    useRunsStore.getState().hydrateThread(
-      "th",
-      [run("r1", "th", "running", 0)],
-      [
-        {
-          id: "r1-0",
-          runId: "r1",
-          seq: 0,
-          ts: 0,
-          kind: "user_message",
-          payload: { text: "go", images: [] },
-        },
-      ],
-      [],
-      "r1",
-    );
-    expect(useRunsStore.getState().filesByThread["th"]).toEqual([
-      { runId: "r1", path: "src/live.ts", diff: "@@ live", added: 3, removed: 0 },
-    ]);
-
-    // A later run's change to the same path wins over the older live row.
-    useRunsStore.getState().registerRun(run("r2", "th", "running", 1));
-    useRunsStore.getState().receiveRunEvent("r2", {
-      id: "r2-0",
-      runId: "r2",
-      seq: 0,
-      ts: 10,
-      kind: "file_changed",
-      payload: { path: "src/live.ts", diff: "@@ live 2", added: 5, removed: 1 },
-    });
-    useRunsStore.getState().hydrateThread(
-      "th",
-      [run("r1", "th", "running", 0), run("r2", "th", "running", 1)],
-      [
-        {
-          id: "r1-0",
-          runId: "r1",
-          seq: 0,
-          ts: 0,
-          kind: "user_message",
-          payload: { text: "go", images: [] },
-        },
-      ],
-      [],
-      "r2",
-    );
-    expect(useRunsStore.getState().filesByThread["th"]).toEqual([
-      { runId: "r2", path: "src/live.ts", diff: "@@ live 2", added: 5, removed: 1 },
-    ]);
   });
 
   it("keeps a second elicitation until the first is answered", () => {

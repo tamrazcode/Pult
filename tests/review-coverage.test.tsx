@@ -222,7 +222,6 @@ describe("Scope B: provider home paths, model prefs, and unfiltered model picker
     useRunsStore.setState({
       runsByThread: {},
       viewsByRun: {},
-      appliedEvents: {},
       commandsByThread: {},
       queueByThread: {},
       desiredModeByThread: {},

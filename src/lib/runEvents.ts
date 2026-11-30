@@ -18,6 +18,7 @@ import { isTauri } from "./tauri";
 import { scheduleGitRefresh } from "../stores/git";
 import { useRunsStore } from "../stores/runs";
 import type { ElicitationSurface } from "../stores/runs";
+import { instanceIdForRun as cachedInstanceIdForRun } from "../stores/runHistoryCache";
 import { useTerminalsStore } from "../stores/terminals";
 import { useThreadsStore } from "../stores/threads";
 import { useUiStore } from "../stores/ui";
@@ -108,7 +109,9 @@ function instanceIdForRun(runId: string): string | null {
     const run = runs.find((candidate) => candidate.id === runId);
     if (run) return run.instanceId;
   }
-  return null;
+  // The background run's transcript may already be evicted; ownership keeps
+  // the last provider options patchable without resurrecting history.
+  return cachedInstanceIdForRun(runId) ?? null;
 }
 
 /**
