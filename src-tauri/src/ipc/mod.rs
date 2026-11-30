@@ -2397,6 +2397,13 @@ pub fn attachments_check_paths(paths: Vec<String>) -> Vec<AttachmentStatus> {
     paths
         .into_iter()
         .map(|path| {
+            if crate::workspace::network_path_blocked(None, std::path::Path::new(&path)) {
+                return AttachmentStatus {
+                    path,
+                    exists: false,
+                    size: None,
+                };
+            }
             let meta = std::fs::metadata(&path).ok();
             AttachmentStatus {
                 path,
@@ -2454,11 +2461,31 @@ pub async fn attachments_read_dropped(
     tokio::task::spawn_blocking(move || {
         paths
             .iter()
-            .map(|path| read_picked_attachment(std::path::Path::new(path)))
+            .map(|path| read_dropped_attachment(std::path::Path::new(path)))
             .collect::<Vec<_>>()
     })
     .await
     .map_err(|e| PultError::internal(format!("dropped files read failed: {e}")))
+}
+
+/// Raw IPC input (unlike the native picker) must not touch a network path.
+fn read_dropped_attachment(path: &std::path::Path) -> PickedAttachment {
+    if crate::workspace::network_path_blocked(None, path) {
+        return PickedAttachment {
+            name: path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("attachment")
+                .to_string(),
+            size: 0,
+            mime_type: String::new(),
+            text: None,
+            data: None,
+            truncated: false,
+            error: Some("network path is not supported".to_string()),
+        };
+    }
+    read_picked_attachment(path)
 }
 
 fn read_picked_attachment(path: &std::path::Path) -> PickedAttachment {

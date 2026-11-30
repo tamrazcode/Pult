@@ -96,7 +96,7 @@
   - **Суть:** Для относительных путей проверяется только отсутствие `..` без `canonical_path` — симлинк или NTFS junction внутри репозитория позволяет в режимах `AutoEdit`/`Auto` автоматически одобрять запись за пределы проекта. Наоборот, абсолютный Windows-путь к *ещё не созданному* файлу падает на `candidate.canonicalize()` (`NotFound`) и ложно считается выходом из песочницы.
   - **Решение:** Использовать уже существующую связку `canonical_path(&resolve_against_root(root, path))` (`L197-230`) и сверять префикс с каноническим `root`.
 
-- [ ] **P0-3. Утечка NTLMv2-хеша и 30–60с зависание потоков на Windows UNC-путях (`\\server\share`)**
+- [x] **P0-3. Утечка NTLMv2-хеша и 30–60с зависание потоков на Windows UNC-путях (`\\server\share`)**
   - **Где:** [src-tauri/src/runtime/mod.rs](../src-tauri/src/runtime/mod.rs) (`safe_path`, `L4811-4865`), [src-tauri/src/runtime/permissions.rs](../src-tauri/src/runtime/permissions.rs) (`L109`, `L210`), [src-tauri/src/ipc/mod.rs](../src-tauri/src/ipc/mod.rs) (`attachments_check_paths`, `L2396-2408`).
   - **Суть:** Вызов `canonicalize()` / `metadata()` на `\\attacker.example\share\x` инициирует исходящее SMB-соединение (порт 445), раскрывая NTLMv2-хеш пользователя и блокируя поток до таймаута SMB.
   - **Решение:** Отклонять `Prefix::UNC` / `Prefix::VerbatimUNC` и префиксы `\\` / `//` до любых обращений к ФС (если сам `root` проекта не является UNC-путём).

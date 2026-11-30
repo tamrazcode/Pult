@@ -100,6 +100,11 @@ impl<'a> PolicyRequest<'a> {
 fn in_workspace(root: &std::path::Path, path: &str) -> bool {
     use std::path::Component;
     let candidate = std::path::Path::new(path);
+    // Never canonicalize an untrusted network path (SMB/NTLM side effects).
+    // A UNC workspace root still accepts its own share lexically.
+    if crate::workspace::network_path_blocked(Some(root), candidate) {
+        return false;
+    }
     // Only a fully rooted drive path is unambiguous; a drive-relative path
     // (`C:foo.txt`) resolves against the process's per-drive cwd, like the
     // fs sandbox's `safe_path` rejects.
@@ -244,19 +249,19 @@ fn canonical_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
 }
 
 /// Did the user approve a write to exactly this path in this run?
-pub fn grant_covers_write(
-    grants: &[ApprovalGrant],
-    root: &std::path::Path,
-    target: &str,
-) -> bool {
+pub fn grant_covers_write(grants: &[ApprovalGrant], root: &std::path::Path, target: &str) -> bool {
+    if crate::workspace::network_path_blocked(Some(root), std::path::Path::new(target)) {
+        return false;
+    }
     let Some(target) = canonical_path(&resolve_against_root(root, target)) else {
         return false;
     };
     grants.iter().any(|grant| {
         matches!(grant.tool_kind.as_str(), "edit" | "delete")
             && grant.paths.iter().any(|path| {
-                canonical_path(&resolve_against_root(root, path))
-                    .is_some_and(|path| path == target)
+                !crate::workspace::network_path_blocked(Some(root), std::path::Path::new(path))
+                    && canonical_path(&resolve_against_root(root, path))
+                        .is_some_and(|path| path == target)
             })
     })
 }

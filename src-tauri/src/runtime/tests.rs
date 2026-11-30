@@ -5005,6 +5005,39 @@ fn sandbox_rejects_drive_relative_paths() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(windows)]
+#[test]
+fn sandbox_rejects_unc_syntax_before_accessing_the_root() {
+    let root = std::env::temp_dir().join(format!(
+        "pult-sandbox-absent-{}-{}",
+        std::process::id(),
+        crate::events::now_millis()
+    ));
+    assert!(!root.exists());
+    // No host or share here. The missing local root also prevents filesystem
+    // access to the candidate on the old implementation.
+    let err = crate::runtime::safe_path(&root, "//").unwrap_err();
+    assert_eq!(err.code, crate::protocol::jsonrpc::ERR_RESOURCE_NOT_FOUND);
+    assert_eq!(err.message, "network path is outside workspace");
+}
+
+#[cfg(windows)]
+#[test]
+fn network_path_guard_distinguishes_workspace_share_from_raw_ipc() {
+    use std::path::Path;
+
+    use crate::workspace::network_path_blocked;
+
+    // Classification only. These paths are never passed to filesystem APIs.
+    let root = Path::new(r"\\server\project\worktree");
+    let same_share = Path::new(r"\\?\UNC\SERVER\PROJECT\worktree\note.txt");
+    let different_share = Path::new(r"\\server\other\note.txt");
+    assert!(!network_path_blocked(Some(root), same_share));
+    assert!(network_path_blocked(Some(root), different_share));
+    assert!(network_path_blocked(None, same_share));
+    assert!(!network_path_blocked(None, Path::new(r"\\?\C:\note.txt")));
+}
+
 /// `safe_path` rejects traversal and absolute paths outside the root, and keeps
 /// accepting paths that resolve inside it.
 #[test]

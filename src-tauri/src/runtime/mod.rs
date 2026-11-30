@@ -4819,6 +4819,15 @@ fn diff_stats(diff: &str) -> (u64, u64) {
 
 /// Reject paths escaping the workspace root (В§5.5: -32002-style typed error).
 pub(crate) fn safe_path(root: &Path, raw: &str) -> Result<PathBuf, RpcError> {
+    // Network paths can start an SMB connection just by being canonicalized.
+    // Reject them lexically first; a UNC workspace root still allows its own
+    // share (containment is checked below).
+    if crate::workspace::network_path_blocked(Some(root), Path::new(raw)) {
+        return Err(RpcError::new(
+            ERR_RESOURCE_NOT_FOUND,
+            "network path is outside workspace",
+        ));
+    }
     let escape = || {
         RpcError::new(
             ERR_RESOURCE_NOT_FOUND,
@@ -4827,8 +4836,8 @@ pub(crate) fn safe_path(root: &Path, raw: &str) -> Result<PathBuf, RpcError> {
     };
     let candidate = Path::new(raw);
     // Rootless POSIX-style paths (/repo/src/main.rs) from an agent whose cwd
-    // is the workspace resolve against the workspace root; drive/UNC paths
-    // are taken as-is and must stay inside the root (checked below).
+    // is the workspace resolve against the workspace root; drive paths are
+    // taken as-is and must stay inside the root (checked below).
     let joined = match candidate.components().next() {
         // Only a fully rooted drive path (`C:\…`) is unambiguous. A
         // drive-relative path (`C:foo.txt`) resolves against the process's

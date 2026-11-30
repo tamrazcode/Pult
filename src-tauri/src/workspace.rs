@@ -7,6 +7,86 @@ use std::path::Path;
 
 use crate::PultError;
 
+/// True when `candidate` names a network path that must not reach the
+/// filesystem. A UNC candidate is allowed only when the trusted workspace root
+/// is a UNC path on the same server and share; no root (raw IPC input) never
+/// authorizes one. Pure lexical check: no filesystem or network access.
+#[cfg(windows)]
+pub fn network_path_blocked(trusted_root: Option<&Path>, candidate: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    match candidate.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                // `\\server/share` and friends parse as UNC but are ambiguous
+                // mixed-separator forms; reject them before any fs call.
+                let raw = prefix.as_os_str().to_string_lossy();
+                if raw.contains('/') && raw.contains('\\') {
+                    return true;
+                }
+                !same_unc_share(trusted_root, server, share)
+            }
+            // Local drives keep working, including rooted verbatim `\\?\C:\…`.
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => false,
+            // Device/verbatim namespaces (`\\.\…`, `\\?\PIPE`, volume GUIDs)
+            // are ambiguous and must not be probed.
+            _ => true,
+        },
+        // `//`, `\\`, `\\server` without a share, and mixed leading
+        // separators are network-like/ambiguous even when the parser keeps
+        // them as a plain root component.
+        _ => starts_with_separator_pair(candidate),
+    }
+}
+
+/// POSIX treats only `/` as a separator; a leading `//` is the one
+/// network-looking form to reject before filesystem work.
+#[cfg(not(windows))]
+pub fn network_path_blocked(_trusted_root: Option<&Path>, candidate: &Path) -> bool {
+    candidate.as_os_str().to_string_lossy().starts_with("//")
+}
+
+#[cfg(windows)]
+fn same_unc_share(
+    trusted_root: Option<&Path>,
+    server: &std::ffi::OsStr,
+    share: &std::ffi::OsStr,
+) -> bool {
+    use std::path::{Component, Prefix};
+
+    let Some(root_prefix) = trusted_root.and_then(|root| match root.components().next() {
+        Some(Component::Prefix(prefix)) => Some(prefix.kind()),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let (root_server, root_share) = match root_prefix {
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => (server, share),
+        _ => return false,
+    };
+    let (Some(server), Some(share), Some(root_server), Some(root_share)) = (
+        server.to_str(),
+        share.to_str(),
+        root_server.to_str(),
+        root_share.to_str(),
+    ) else {
+        return false;
+    };
+    !server.is_empty()
+        && !share.is_empty()
+        && server.eq_ignore_ascii_case(root_server)
+        && share.eq_ignore_ascii_case(root_share)
+}
+
+#[cfg(windows)]
+fn starts_with_separator_pair(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+
+    let mut chars = path.as_os_str().encode_wide();
+    let is_separator = |c: u16| c == u16::from(b'\\') || c == u16::from(b'/');
+    matches!((chars.next(), chars.next()), (Some(a), Some(b)) if is_separator(a) && is_separator(b))
+}
+
 /// Directories that never belong in a mention list (VCS, build output, pult).
 const IGNORED_DIRS: [&str; 11] = [
     ".git",
