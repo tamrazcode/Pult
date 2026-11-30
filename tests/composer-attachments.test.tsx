@@ -160,7 +160,7 @@ describe("composer attachments", () => {
       selectedInstanceId: null,
       instanceByThread: {},
       paletteOpen: false,
-      composerPrefill: null,
+      composerFocusThreadId: null,
       instances: [],
     });
     useSettingsStore.setState({

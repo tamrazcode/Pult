@@ -176,6 +176,7 @@ describe("composer", () => {
       selectedInstanceId: "mock",
       instanceByThread: {},
       paletteOpen: false,
+      composerFocusThreadId: null,
       instances: [],
     });
     useSettingsStore.setState({ permissionMode: "supervised", glassOpacity: 100 });
@@ -262,6 +263,17 @@ describe("composer", () => {
       th: "thread one",
       other: "thread two",
     });
+  });
+
+  it("only the destination composer consumes its pending focus request", async () => {
+    useUiStore.getState().setComposerFocusThreadId("other");
+    const { rerender } = render(<Composer threadId="th" />);
+    expect(screen.getByRole("textbox")).not.toHaveFocus();
+    expect(useUiStore.getState().composerFocusThreadId).toBe("other");
+
+    rerender(<Composer threadId="other" />);
+    await waitFor(() => expect(screen.getByRole("textbox")).toHaveFocus());
+    expect(useUiStore.getState().composerFocusThreadId).toBeNull();
   });
 
   it("picks a slash command with the leading slash in the textarea", () => {

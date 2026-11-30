@@ -6,6 +6,7 @@ import { projectInitials, projectMonogram } from "../../lib/projectColor";
 import { useGitStore } from "../../stores/git";
 import { useProjectsStore } from "../../stores/projects";
 import { useThreadsStore } from "../../stores/threads";
+import { useDraftsStore } from "../../stores/drafts";
 import { useUiStore } from "../../stores/ui";
 import { useT } from "../../lib/i18n";
 
@@ -40,7 +41,6 @@ export function ProjectInfoWidget({ threadId }: { threadId: string }) {
   );
   const git = useGitStore((s) => s.byThread[threadId]);
   const setRightPanelTab = useUiStore((s) => s.setRightPanelTab);
-  const setComposerPrefill = useUiStore((s) => s.setComposerPrefill);
   const [scripts, setScripts] = useState<ProjectScript[]>([]);
   const [adding, setAdding] = useState(false);
   const [draftName, setDraftName] = useState("");
@@ -167,9 +167,13 @@ export function ProjectInfoWidget({ threadId }: { threadId: string }) {
             <button
               type="button"
               title={script.command}
-              onClick={() =>
-                setComposerPrefill(t("panels.widget.run", { command: script.command }))
-              }
+              onClick={() => {
+                if (thread?.parentThreadId) return;
+                useDraftsStore
+                  .getState()
+                  .setDraft(threadId, t("panels.widget.run", { command: script.command }));
+                useUiStore.getState().setComposerFocusThreadId(threadId);
+              }}
               className="min-w-0 flex-1 truncate rounded-(--radius-sm) px-1 py-0.5 text-left font-mono text-xs text-text-secondary transition hover:bg-hover hover:text-text-primary"
             >
               {script.name}

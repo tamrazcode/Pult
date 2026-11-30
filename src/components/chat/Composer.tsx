@@ -270,7 +270,7 @@ export function Composer({ threadId }: { threadId?: string }) {
   const selectedInstanceId = useUiStore((s) => s.selectedInstanceId);
   const instances = useUiStore((s) => s.instances);
   const paletteOpen = useUiStore((s) => s.paletteOpen);
-  const composerPrefill = useUiStore((s) => s.composerPrefill);
+  const composerFocusThreadId = useUiStore((s) => s.composerFocusThreadId);
   const activeElicitation = useRunsStore((s) => s.activeElicitation);
   const commands = useRunsStore((s) => (threadId ? s.commandsByThread[threadId] : undefined));
   const queue = useRunsStore((s) => (threadId ? s.queueByThread[threadId] : undefined));
@@ -279,13 +279,17 @@ export function Composer({ threadId }: { threadId?: string }) {
   const sendKey = useSettingsStore((s) => s.sendKey);
   const glassOpacity = useSettingsStore((s) => s.glassOpacity);
 
-  // A Branch action hands the message text over once; consume it here.
+  // A Branch or project script targets one thread's composer; only that
+  // composer consumes the request and focuses its own textarea.
   useEffect(() => {
-    if (!composerPrefill) return;
-    setValue(composerPrefill);
-    useUiStore.getState().setComposerPrefill(null);
-    requestAnimationFrame(() => textareaRef.current?.focus());
-  }, [composerPrefill, setValue]);
+    if (!threadId || composerFocusThreadId !== threadId) return;
+    const frame = requestAnimationFrame(() => {
+      if (useUiStore.getState().composerFocusThreadId !== threadId) return;
+      useUiStore.getState().setComposerFocusThreadId(null);
+      textareaRef.current?.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [composerFocusThreadId, threadId]);
 
   // Reopening a thread restores the provider it last used; a stale send error
   // from another thread must not leak into this composer.

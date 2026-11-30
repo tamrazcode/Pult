@@ -121,7 +121,7 @@
   - **Суть:** Запрос идёт с `ORDER BY seq ASC` и обрывается (`break`), когда сумма символов превышает `8_000`. В длинных задачах родительский агент получает вступительные рассуждения субагента, а итоговый вывод в конце полностью отрезается.
   - **Решение:** Читать `ORDER BY seq DESC` с конца до набора `REPORT_LIMIT` символов и разворачивать буфер в прямом порядке.
 
-- [ ] **P0-8. Сломанная функция «Branch from message» во фронтенде**
+- [x] **P0-8. Сломанная функция «Branch from message» во фронтенде**
   - **Где:** [src/components/chat/MessagesTimeline.tsx](../src/components/chat/MessagesTimeline.tsx) (`L1428-1446`), [src/components/chat/Composer.tsx](../src/components/chat/Composer.tsx) (`L283-288`), [src/routes/__root.tsx](../src/routes/__root.tsx) (`L76-80`).
   - **Суть:** `setComposerPrefill(text)` вызывается синхронно до смены роута; `useEffect` текущего `Composer` срабатывает раньше навигации в `__root.tsx`, затирает черновик старого чата, а новый чат открывается пустым.
   - **Решение:** Писать текст напрямую в `useDraftsStore.getState().setDraft(next.id, text)` перед `setPendingThread(next.id)` и удалить `composerPrefill`.

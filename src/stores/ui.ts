@@ -44,8 +44,8 @@ interface UiState {
   selectedInstanceId: string | null;
   /** ⌘K command palette visibility (§6.7) — opened from hotkeys and buttons. */
   paletteOpen: boolean;
-  /** One-shot text handed to the composer (Branch from a message). */
-  composerPrefill: string | null;
+  /** Thread whose composer should take focus next (Branch, project script). */
+  composerFocusThreadId: string | null;
   /** Target queued for the built-in browser surface (path or URL). */
   browserTarget: string | null;
   /** Full-screen image preview (chat images, generated images, attachments). */
@@ -71,7 +71,7 @@ interface UiState {
   setProjectWidgetOpen: (open: boolean) => void;
   setRightPanelTab: (tab: RightPanelTab) => void;
   setPaletteOpen: (open: boolean) => void;
-  setComposerPrefill: (text: string | null) => void;
+  setComposerFocusThreadId: (threadId: string | null) => void;
   openFilePreview: (path: string | null) => void;
   openInBrowserPanel: (target: string) => void;
   setBrowserTarget: (target: string | null) => void;
@@ -172,7 +172,7 @@ export const useUiStore = create<UiState>((set) => ({
   selectedInstanceId: null,
   instanceByThread: {},
   paletteOpen: false,
-  composerPrefill: null,
+  composerFocusThreadId: null,
   filePreview: null,
   browserTarget: null,
   imagePreview: null,
@@ -214,7 +214,7 @@ export const useUiStore = create<UiState>((set) => ({
       sidebarOpen: isNarrowViewport() ? false : s.sidebarOpen,
     })),
   setPaletteOpen: (paletteOpen) => set({ paletteOpen }),
-  setComposerPrefill: (composerPrefill) => set({ composerPrefill }),
+  setComposerFocusThreadId: (composerFocusThreadId) => set({ composerFocusThreadId }),
   openFilePreview: (filePreview) =>
     set((s) => ({
       filePreview,

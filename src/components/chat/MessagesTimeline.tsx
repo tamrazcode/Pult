@@ -55,6 +55,7 @@ import {
 import type { DelegatedTask, ImageInput } from "../../lib/types";
 import { useThreadsStore } from "../../stores/threads";
 import { useSettingsStore } from "../../stores/settings";
+import { useDraftsStore } from "../../stores/drafts";
 import { useUiStore } from "../../stores/ui";
 import type {
   ApprovalRequest,
@@ -1434,10 +1435,11 @@ function MessageActions({
         workspace: thread.workspace,
         worktree: false,
       })
-      .then(async (next) => {
-        // The message text seeds the branch's first turn; transcript history
-        // stays in the source thread.
-        useUiStore.getState().setComposerPrefill(text);
+      .then((next) => {
+        // The message text seeds the branch's draft; transcript history stays
+        // in the source thread.
+        useDraftsStore.getState().setDraft(next.id, text);
+        useUiStore.getState().setComposerFocusThreadId(next.id);
         useUiStore.getState().setPendingThread(next.id);
       })
       .catch((err) =>

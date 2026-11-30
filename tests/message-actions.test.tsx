@@ -27,6 +27,7 @@ vi.mock("../src/components/chat/Markdown", () => ({
 
 import { MessagesTimeline, formatElapsed } from "../src/components/chat/MessagesTimeline";
 import { formatTime } from "../src/lib/i18n";
+import { useDraftsStore } from "../src/stores/drafts";
 import { useRunsStore } from "../src/stores/runs";
 import { useSettingsStore } from "../src/stores/settings";
 import { useThreadsStore } from "../src/stores/threads";
@@ -74,10 +75,11 @@ describe("MessageActions", () => {
       loaded: true,
     });
     useUiStore.setState({
-      composerPrefill: null,
+      composerFocusThreadId: null,
       pendingThreadId: null,
       globalError: null,
     });
+    useDraftsStore.setState({ byThread: { "th-1": "Unsent source draft" } });
     useSettingsStore.setState({
       showTimestamps: true,
     });
@@ -117,7 +119,7 @@ describe("MessageActions", () => {
     expect(writeText).toHaveBeenCalledWith("Assistant reply");
   });
 
-  it("branches into a new thread and sets ui.composerPrefill and ui.pendingThreadId", async () => {
+  it("seeds the new thread draft before opening it and preserves the source draft", async () => {
     const branchedThread: Thread = {
       ...baseThread,
       id: "th-branch",
@@ -128,19 +130,34 @@ describe("MessageActions", () => {
 
     render(<MessagesTimeline threadId="th-1" />);
 
-    const branchButtons = screen.getAllByRole("button", { name: "Branch from message" });
-    fireEvent.click(branchButtons[1]);
+    let draftsWhenOpening: Record<string, string> | undefined;
+    const unsubscribe = useUiStore.subscribe((state, previous) => {
+      if (
+        state.pendingThreadId === "th-branch" &&
+        state.pendingThreadId !== previous.pendingThreadId
+      ) {
+        draftsWhenOpening = useDraftsStore.getState().byThread;
+      }
+    });
+    try {
+      const branchButtons = screen.getAllByRole("button", { name: "Branch from message" });
+      fireEvent.click(branchButtons[1]);
 
-    await waitFor(() =>
+      await waitFor(() => {
+        expect(useUiStore.getState().pendingThreadId).toBe("th-branch");
+      });
       expect(createThreadSpy).toHaveBeenCalledWith("proj-1", "Branch: Assistant reply", {
         workspace: "C:\\work\\proj-1",
         worktree: false,
-      }),
-    );
-    await waitFor(() => {
-      expect(useUiStore.getState().composerPrefill).toBe("Assistant reply");
-      expect(useUiStore.getState().pendingThreadId).toBe("th-branch");
-    });
+      });
+      expect(draftsWhenOpening).toEqual({
+        "th-1": "Unsent source draft",
+        "th-branch": "Assistant reply",
+      });
+    } finally {
+      unsubscribe();
+      createThreadSpy.mockRestore();
+    }
   });
 
   it("shows timestamps when settings.showTimestamps is true and hides them when false", () => {
