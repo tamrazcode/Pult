@@ -3293,10 +3293,20 @@ async fn run_turn(task: RunTask) -> Result<(), crate::PultError> {
                                         pending.option_kinds.get(option_id).cloned()
                                     {
                                         if kind.starts_with("allow") {
+                                            // Only an explicit "always" is permanent; other
+                                            // execute allows cover a single terminal spawn.
+                                            let remaining_uses = if pending.tool_kind == "execute"
+                                                && kind != "allow_always"
+                                            {
+                                                Some(1)
+                                            } else {
+                                                None
+                                            };
                                             approval_grants.push(
                                                 crate::runtime::permissions::ApprovalGrant {
                                                     tool_kind: pending.tool_kind.clone(),
                                                     paths: pending.paths.clone(),
+                                                    remaining_uses,
                                                 },
                                             );
                                         }
@@ -3475,7 +3485,7 @@ async fn run_turn(task: RunTask) -> Result<(), crate::PultError> {
                             if let Err(message) =
                                 crate::runtime::permissions::authorize_terminal(
                                     mode,
-                                    &approval_grants,
+                                    &mut approval_grants,
                                 )
                             {
                                 let _ = conn

@@ -190,6 +190,8 @@ pub struct ApprovalGrant {
     pub tool_kind: String,
     /// Locations from the approved request; empty means "unknown target".
     pub paths: Vec<String>,
+    /// Terminal authorizations left for this grant; None means unlimited.
+    pub remaining_uses: Option<usize>,
 }
 
 /// Same mapping the fs sandbox uses: a rootless POSIX path belongs to the
@@ -249,14 +251,22 @@ pub fn grant_covers_write(
 
 /// Supervised and Auto Edit require an approved `execute` before a terminal
 /// process may be created; Auto and Full Access do not.
-pub fn authorize_terminal(mode: PermissionMode, grants: &[ApprovalGrant]) -> Result<(), &'static str> {
+pub fn authorize_terminal(
+    mode: PermissionMode,
+    grants: &mut [ApprovalGrant],
+) -> Result<(), &'static str> {
     match mode {
         PermissionMode::Supervised | PermissionMode::AutoEdit => {
-            if grants.iter().any(|grant| grant.tool_kind == "execute") {
-                Ok(())
-            } else {
-                Err("the agent must request permission before starting a terminal")
+            let Some(grant) = grants
+                .iter_mut()
+                .find(|grant| grant.tool_kind == "execute" && grant.remaining_uses != Some(0))
+            else {
+                return Err("the agent must request permission before starting a terminal");
+            };
+            if let Some(remaining) = grant.remaining_uses.as_mut() {
+                *remaining -= 1;
             }
+            Ok(())
         }
         PermissionMode::Auto | PermissionMode::FullAccess => Ok(()),
     }
@@ -441,6 +451,7 @@ mod tests {
         let grant = ApprovalGrant {
             tool_kind: "edit".to_string(),
             paths: vec![target_text.clone()],
+            remaining_uses: None,
         };
 
         assert!(authorize_write(PermissionMode::Supervised, &[], &dir, &target_text).is_err());
@@ -457,12 +468,14 @@ mod tests {
         let other = ApprovalGrant {
             tool_kind: "edit".to_string(),
             paths: vec![dir.join("other.txt").to_string_lossy().into_owned()],
+            remaining_uses: None,
         };
         assert!(authorize_write(PermissionMode::Supervised, &[other], &dir, &target_text).is_err());
         // An execute grant never authorizes a write.
         let execute = ApprovalGrant {
             tool_kind: "execute".to_string(),
             paths: vec![target_text.clone()],
+            remaining_uses: None,
         };
         assert!(
             authorize_write(PermissionMode::Supervised, &[execute], &dir, &target_text).is_err()
@@ -473,6 +486,7 @@ mod tests {
         let rooted = ApprovalGrant {
             tool_kind: "edit".to_string(),
             paths: vec![relative.to_string()],
+            remaining_uses: None,
         };
         assert!(
             authorize_write(PermissionMode::Supervised, &[rooted], &dir, relative).is_ok(),
@@ -482,16 +496,30 @@ mod tests {
 
     #[test]
     fn terminals_need_a_grant_in_supervised_and_auto_edit() {
-        let grant = ApprovalGrant {
+        let mut grants = [ApprovalGrant {
             tool_kind: "execute".to_string(),
             paths: Vec::new(),
-        };
-        assert!(authorize_terminal(PermissionMode::Supervised, &[]).is_err());
-        assert!(authorize_terminal(PermissionMode::AutoEdit, &[]).is_err());
-        assert!(authorize_terminal(PermissionMode::Supervised, std::slice::from_ref(&grant)).is_ok());
-        assert!(authorize_terminal(PermissionMode::AutoEdit, std::slice::from_ref(&grant)).is_ok());
-        assert!(authorize_terminal(PermissionMode::Auto, &[]).is_ok());
-        assert!(authorize_terminal(PermissionMode::FullAccess, &[]).is_ok());
+            remaining_uses: None,
+        }];
+        assert!(authorize_terminal(PermissionMode::Supervised, &mut []).is_err());
+        assert!(authorize_terminal(PermissionMode::AutoEdit, &mut []).is_err());
+        assert!(authorize_terminal(PermissionMode::Supervised, &mut grants).is_ok());
+        assert!(authorize_terminal(PermissionMode::AutoEdit, &mut grants).is_ok());
+        assert!(authorize_terminal(PermissionMode::Auto, &mut []).is_ok());
+        assert!(authorize_terminal(PermissionMode::FullAccess, &mut []).is_ok());
+    }
+
+    #[test]
+    fn terminal_allow_once_is_consumed_in_restricted_modes() {
+        for mode in [PermissionMode::Supervised, PermissionMode::AutoEdit] {
+            let mut grants = [ApprovalGrant {
+                tool_kind: "execute".into(),
+                paths: Vec::new(),
+                remaining_uses: Some(1),
+            }];
+            assert!(authorize_terminal(mode, &mut grants).is_ok());
+            assert!(authorize_terminal(mode, &mut grants).is_err());
+        }
     }
 
     #[test]
