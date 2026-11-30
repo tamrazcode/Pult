@@ -92,33 +92,45 @@ impl<'a> PolicyRequest<'a> {
     }
 }
 
-/// A path is "within the workspace" when it is inside `root` (or relative).
-/// Absolute POSIX paths from agents whose cwd IS the workspace count as
-/// inside (they are remapped by the fs sandbox, §5.5); `..` anywhere in such
-/// a path means an escape attempt.
+/// A path is "within the workspace" when, after the fs sandbox mapping, its
+/// nearest existing canonical ancestor stays under the canonical root. Missing
+/// tail components are allowed (new files), but `..` is an escape attempt
+/// before resolution, and an existing node that cannot be resolved (dangling
+/// symlink/reparse point) must not be approved by name.
 fn in_workspace(root: &std::path::Path, path: &str) -> bool {
     use std::path::Component;
     let candidate = std::path::Path::new(path);
-    // Dispatch on the FIRST component. On Windows a rootless POSIX path
-    // (/repo/..) reports is_relative()==true while still meaning an
-    // absolute-from-cwd path for the agent, so the RootDir case must be
-    // handled before any is_relative shortcut.
-    match candidate.components().next() {
-        // Drive/UNC-qualified: containment against the real root. Canonicalize
-        // both sides so `\\?\` verbatim prefixes do not fail the comparison.
-        Some(Component::Prefix(_)) => match (candidate.canonicalize(), root.canonicalize()) {
-            (Ok(real), Ok(base)) => real.starts_with(base),
-            // Unresolvable absolute path: conservatively outside.
-            _ => false,
-        },
-        // POSIX-rootless (/repo/...): the sandbox maps it under the
-        // workspace; any ParentDir component is an escape attempt.
-        Some(Component::RootDir) => {
-            let mut comps = candidate.components().skip(1);
-            !comps.any(|c| c == Component::ParentDir)
+    // Only a fully rooted drive path is unambiguous; a drive-relative path
+    // (`C:foo.txt`) resolves against the process's per-drive cwd, like the
+    // fs sandbox's `safe_path` rejects.
+    if matches!(candidate.components().next(), Some(Component::Prefix(_)))
+        && !matches!(candidate.components().nth(1), Some(Component::RootDir))
+    {
+        return false;
+    }
+    // Reject `..` on the raw input, before canonicalization can hide it.
+    if candidate.components().any(|c| c == Component::ParentDir) {
+        return false;
+    }
+    let Ok(base) = root.canonicalize() else {
+        return false;
+    };
+    let resolved = resolve_against_root(root, path);
+    // With `..` rejected, a missing tail cannot escape: the nearest existing
+    // ancestor decides. Climb only past genuinely absent nodes; an existing
+    // node that fails to canonicalize (or any other error) fails closed.
+    let mut probe = resolved.as_path();
+    loop {
+        match probe.canonicalize() {
+            Ok(real) => return real.starts_with(&base),
+            Err(_) => match probe.symlink_metadata() {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => match probe.parent() {
+                    Some(parent) => probe = parent,
+                    None => return false,
+                },
+                _ => return false,
+            },
         }
-        // Relative: joined with the root by the sandbox, so `..` is an escape.
-        _ => !candidate.components().any(|c| c == Component::ParentDir),
     }
 }
 
@@ -314,7 +326,7 @@ mod tests {
     use super::*;
 
     fn root() -> std::path::PathBuf {
-        std::env::temp_dir().join("pult-m3-policy")
+        std::env::temp_dir()
     }
 
     fn opts() -> Vec<PolicyOption> {
@@ -332,6 +344,21 @@ mod tests {
                 kind: "reject_once".into(),
             },
         ]
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn auto_edit_accepts_a_new_absolute_workspace_file() {
+        let root = std::env::temp_dir().canonicalize().unwrap();
+        let target = root.join(format!("pult-new-edit-{}.txt", std::process::id()));
+        assert!(!target.exists());
+        let paths = [target.to_string_lossy().into_owned()];
+        let options = opts();
+        let request = req("edit", &paths, &options, None);
+        assert_eq!(
+            resolve(PermissionMode::AutoEdit, &root, &request),
+            PolicyDecision::AutoResolve("allow".into())
+        );
     }
 
     fn req<'a>(

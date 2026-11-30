@@ -91,7 +91,7 @@
   - **Суть:** `ApprovalGrant` для `tool_kind == "execute"` добавляется в `approval_grants` и никогда не расходуется; `authorize_terminal` проверяет только `.any(...)`. После одного разрешения на `git status` агент может вызывать `terminal/create` с любыми командами без повторного спроса.
   - **Решение:** Хранить в `ApprovalGrant` счётчик `remaining_uses: Option<usize>` (`Some(1)` для `allow_once`, `None` для `allow_always`) и списывать его при каждом `TerminalCreate`.
 
-- [ ] **P0-2. Обход границ рабочей папки через NTFS-junction / симлинки и ложные отказы на новых файлах в `permissions::in_workspace`**
+- [x] **P0-2. Обход границ рабочей папки через NTFS-junction / симлинки и ложные отказы на новых файлах в `permissions::in_workspace`**
   - **Где:** [src-tauri/src/runtime/permissions.rs](../src-tauri/src/runtime/permissions.rs) (`L99-123`).
   - **Суть:** Для относительных путей проверяется только отсутствие `..` без `canonical_path` — симлинк или NTFS junction внутри репозитория позволяет в режимах `AutoEdit`/`Auto` автоматически одобрять запись за пределы проекта. Наоборот, абсолютный Windows-путь к *ещё не созданному* файлу падает на `candidate.canonicalize()` (`NotFound`) и ложно считается выходом из песочницы.
   - **Решение:** Использовать уже существующую связку `canonical_path(&resolve_against_root(root, path))` (`L197-230`) и сверять префикс с каноническим `root`.
