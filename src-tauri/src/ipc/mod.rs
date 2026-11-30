@@ -2844,15 +2844,12 @@ pub async fn orchestrator_tasks_list(
 ) -> Result<Vec<serde_json::Value>, PultError> {
     let runtime = runtime.inner().clone();
     run_blocking("orchestrator_tasks_list", move || {
-        let tasks = runtime.store().list_delegated_tasks(&thread_id)?;
+        let tasks = runtime
+            .store()
+            .list_delegated_tasks_with_queued_count(&thread_id)?;
         Ok(tasks
             .into_iter()
-            .map(|task| {
-                let queued = runtime
-                    .store()
-                    .list_queue(&task.child_thread_id)
-                    .map(|queue| queue.len())
-                    .unwrap_or(0);
+            .map(|(task, queued)| {
                 let mut value = serde_json::to_value(&task).unwrap_or(serde_json::Value::Null);
                 if let Some(object) = value.as_object_mut() {
                     object.insert("queuedCount".to_string(), serde_json::json!(queued));

@@ -144,6 +144,37 @@ impl Store {
         })
     }
 
+    /// Tasks plus the number of unclaimed queued messages per child thread, in
+    /// one read: the IPC list path must not issue a query per child.
+    pub fn list_delegated_tasks_with_queued_count(
+        &self,
+        parent_thread_id: &str,
+    ) -> Result<Vec<(DelegatedTaskRecord, u64)>, PultError> {
+        self.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {TASK_COLUMNS},
+                        (SELECT COUNT(*) FROM queue_items q
+                         WHERE q.thread_id = delegated_tasks.child_thread_id
+                           AND q.claiming_run_id IS NULL) AS queued_count
+                     FROM delegated_tasks
+                     WHERE parent_thread_id = ?1 ORDER BY started_at ASC, id ASC"
+                ))
+                .map_err(|e| sql("delegated_tasks list with queued prepare", e))?;
+            let rows = stmt
+                .query_map([parent_thread_id], |row| {
+                    let queued: i64 = row.get("queued_count")?;
+                    Ok((task_from_row(row)?, queued as u64))
+                })
+                .map_err(|e| sql("delegated_tasks list with queued", e))?;
+            let mut tasks = Vec::new();
+            for row in rows {
+                tasks.push(row.map_err(|e| sql("delegated_tasks list with queued row", e))?);
+            }
+            Ok(tasks)
+        })
+    }
+
     /// Task owning a live child run (used by the runtime finalizer).
     pub fn find_delegated_task_by_child_run(
         &self,

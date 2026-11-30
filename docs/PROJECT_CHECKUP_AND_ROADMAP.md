@@ -135,7 +135,7 @@
   - **Суть:** Один `std::sync::Mutex<Connection>` убивает параллельное чтение WAL (как показал бенчмарк, `usage_report` стопорит запись стриминга в 1 338 раз), а синхронные команды (`threads_list`, `diagnostics_process_tree` с `sysinfo`, `diagnostics_kill_process`, `providers_detect_installed` с копированием бинарников) блокируют главный поток окна Windows.
   - **Решение:** Оставить 1 пишущее соединение + пул из 2–4 `SQLITE_OPEN_READ_ONLY` соединений для чтений; перевести дисковые/процессные/SQLite IPC-команды на `async fn` + `tokio::task::spawn_blocking`.
 
-- [ ] **P1-2. Индексы SQLite для `usage_report`, внешних ключей `ON DELETE CASCADE` и выборок**
+- [x] **P1-2. Индексы SQLite для `usage_report`, внешних ключей `ON DELETE CASCADE` и выборок**
   - **Где:** [src-tauri/src/store/migrations.rs](../src-tauri/src/store/migrations.rs), [src-tauri/src/store/usage.rs](../src-tauri/src/store/usage.rs) (`L112-194`).
   - **Суть:** Нет частичного индекса для `events.kind = 'usage'`; нет индексов на `delegated_tasks(parent_run_id)`, `delegated_tasks(child_run_id)`, `threads(project_id)` и составного `threads(updated_at DESC, created_at DESC)`; `orchestrator_tasks_list` делает N+1 запросов `list_queue`.
   - **Решение:** Добавить миграцию №10 с индексами `CREATE INDEX idx_events_usage ON events(run_id, seq DESC) WHERE kind = 'usage'`, индексами на FK-колонки `delegated_tasks` / `threads` и `COUNT(*)` запросом очереди.

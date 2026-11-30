@@ -84,6 +84,33 @@ fn migration_6_lineage_and_delegated_tasks_are_idempotent_and_orphaned() {
     assert_eq!(first.id, second.id);
     assert_eq!(store.list_delegated_tasks("parent").unwrap().len(), 1);
 
+    for (id, thread_id, created_at) in [
+        ("q-claimed", "child", 100),
+        ("q-ready", "child", 200),
+        ("q-parent", "parent", 300),
+    ] {
+        store
+            .enqueue_queue_item(&records::QueueItem {
+                id: id.into(),
+                thread_id: thread_id.into(),
+                instance_id: "inst-2".into(),
+                text: "queued".into(),
+                images: Vec::new(),
+                mode: None,
+                config_options: Default::default(),
+                created_at,
+            })
+            .unwrap();
+    }
+    let claimed = store.claim_queue_head("child", "claim").unwrap().unwrap();
+    assert_eq!(claimed.id, "q-claimed");
+    let counted = store
+        .list_delegated_tasks_with_queued_count("parent")
+        .unwrap();
+    assert_eq!(counted.len(), 1);
+    assert_eq!(counted[0].0.id, "task-1");
+    assert_eq!(counted[0].1, 1);
+
     store
         .mark_delegated_tasks_notified(&["task-1".to_string()], 5_000)
         .unwrap();
@@ -723,6 +750,36 @@ fn disk_readers_overlap_and_keep_their_own_snapshots() {
 }
 
 #[test]
+fn usage_scan_uses_the_partial_index_without_sorting() {
+    let store = Store::open_in_memory().unwrap();
+    let plan = store
+        .with_read_conn(|conn| {
+            let mut statement = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT e.run_id, e.seq, e.payload, r.thread_id, t.title, pt.title
+                     FROM events AS e
+                     JOIN runs AS r ON r.id = e.run_id
+                     JOIN threads AS t ON t.id = r.thread_id
+                     LEFT JOIN threads AS pt ON pt.id = t.parent_thread_id
+                     WHERE e.kind = 'usage'
+                     ORDER BY e.run_id ASC, e.seq ASC",
+                )
+                .unwrap();
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap();
+            Ok(rows
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("\n"))
+        })
+        .unwrap();
+    assert!(plan.contains("idx_events_usage"), "{plan}");
+    assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+}
+
+#[test]
 fn reopening_runs_migrations_once() {
     let path = unique_temp_path("migrations");
 
@@ -734,7 +791,7 @@ fn reopening_runs_migrations_once() {
                 .map_err(|e| sql("read user_version", e))
         })
         .unwrap();
-    assert_eq!(version, 9, "migrations applied through v9");
+    assert_eq!(version, 10, "migrations applied through v10");
     drop(first);
 
     let second = Store::open(&path).unwrap();
@@ -1044,7 +1101,7 @@ fn migration_v3_to_v4_preserves_threads_and_adds_projects_pinned() {
                 .map_err(|e| sql("read user_version", e))
         })
         .unwrap();
-    assert_eq!(version, 9, "migrations v4-v9 should bump user_version to 9");
+    assert_eq!(version, 10, "migrations after v3 bump user_version to v10");
 
     let has_pinned_col: bool = store
         .with_conn(|conn| {

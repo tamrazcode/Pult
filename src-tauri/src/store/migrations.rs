@@ -21,6 +21,7 @@ const MIGRATIONS: &[MigrationFn] = &[
     migration_7,
     migration_8,
     migration_9,
+    migration_10,
 ];
 
 /// Applies every migration newer than the stored `user_version`.
@@ -298,4 +299,24 @@ fn migration_9(conn: &Connection) -> Result<(), PultError> {
         "#,
     )
     .map_err(|e| sql("migration 9: delegated task parent notification", e))
+}
+
+/// Version 10: query-shaped indexes. The usage report scans `kind = 'usage'`
+/// events in `(run_id, seq)` order, so a partial covering index avoids both a
+/// full scan and a sort. The remaining indexes back delegated-task and thread
+/// listings; `idx_threads_updated_at` is superseded by the wider sort index.
+fn migration_10(conn: &Connection) -> Result<(), PultError> {
+    conn.execute_batch(
+        r#"
+        CREATE INDEX idx_events_usage ON events(run_id ASC, seq ASC) WHERE kind = 'usage';
+
+        CREATE INDEX idx_delegated_tasks_parent_run ON delegated_tasks(parent_run_id);
+        CREATE INDEX idx_delegated_tasks_child_run_started ON delegated_tasks(child_run_id, started_at DESC);
+
+        CREATE INDEX idx_threads_project ON threads(project_id);
+        DROP INDEX IF EXISTS idx_threads_updated_at;
+        CREATE INDEX idx_threads_updated_created ON threads(updated_at DESC, created_at DESC);
+        "#,
+    )
+    .map_err(|e| sql("migration 10: query indexes", e))
 }
