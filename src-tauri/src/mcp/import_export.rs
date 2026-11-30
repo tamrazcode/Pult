@@ -180,17 +180,13 @@ fn split_secrets(value: Option<&Value>) -> (BTreeMap<String, String>, Vec<Secret
             plain.insert(key.clone(), value.to_string());
             continue;
         }
-        // Claude/Cursor templates leave `${VAR}`; resolve from the environment
-        // when possible, otherwise ask the user to fill the secret in.
-        let resolved = placeholder_name(value)
-            .and_then(|name| std::env::var(name).ok())
-            .or_else(|| {
-                if placeholder_name(value).is_some() {
-                    None
-                } else {
-                    Some(value.to_string())
-                }
-            });
+        // A `${VAR}` placeholder is never resolved from the host environment:
+        // it stays unset until the user fills it in. Anything else is literal.
+        let resolved = if placeholder_name(value).is_some() {
+            None
+        } else {
+            Some(value.to_string())
+        };
         secret.push(SecretInput {
             key: key.clone(),
             value: resolved,
@@ -291,6 +287,37 @@ mod tests {
 
     fn input(value: Value) -> CustomMcpServerInput {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn import_keeps_secret_placeholders_unset() {
+        const VAR: &str = "PULT_TEST_MCP_IMPORT_PLACEHOLDER";
+        let previous = std::env::var_os(VAR);
+        std::env::set_var(VAR, "fixture");
+        let entry = json!({
+            "API_TOKEN": format!("${{{VAR}}}"),
+            "OTHER_TOKEN": "explicit-fixture",
+            "LOG_LEVEL": "debug"
+        });
+        let (plain, secrets) = split_secrets(Some(&entry));
+        if let Some(previous) = previous {
+            std::env::set_var(VAR, previous);
+        } else {
+            std::env::remove_var(VAR);
+        }
+
+        assert_eq!(plain.get("LOG_LEVEL").map(String::as_str), Some("debug"));
+        let placeholder = secrets
+            .iter()
+            .find(|secret| secret.key == "API_TOKEN")
+            .unwrap();
+        assert!(placeholder.value.is_none());
+        let explicit = secrets
+            .iter()
+            .find(|secret| secret.key == "OTHER_TOKEN")
+            .unwrap();
+        assert_eq!(explicit.value.as_deref(), Some("explicit-fixture"));
     }
 
     #[tokio::test]

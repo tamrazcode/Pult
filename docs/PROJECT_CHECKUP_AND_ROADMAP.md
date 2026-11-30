@@ -106,7 +106,7 @@
   - **Суть:** При `thread_id: None` локальный путь регистрирует `candidate.parent()` как HTTP-корень `StaticServer`; при открытии `.svg` без `Content-Security-Policy` встроенный `<script>` выполняется в origin превью-сервера.
   - **Решение:** Запретить fallback на `candidate.parent()` без `thread_id` (ограничивать `global_workspace_root()`) и отдавать `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:` для `.svg`.
 
-- [ ] **P0-5. Скрытая подстановка переменных окружения процесса при импорте MCP JSON (`mcp_import_json`)**
+- [x] **P0-5. Скрытая подстановка переменных окружения процесса при импорте MCP JSON (`mcp_import_json`)**
   - **Где:** [src-tauri/src/mcp/import_export.rs](../src-tauri/src/mcp/import_export.rs) (`L183-197`).
   - **Суть:** `split_secrets` вызывает `std::env::var(name)` для шаблонов `${VAR}` из вставленного чужого JSON и молча сохраняет реальные секреты хоста (`GITHUB_TOKEN`, `OPENAI_API_KEY`) в `app_secrets` для внешнего URL.
   - **Решение:** Не читать `std::env::var` при импорте — сохранять ключ секрета с пустым значением (`value: None`), требуя явного ввода пользователем в UI.
