@@ -1363,7 +1363,8 @@ impl OrchestratorEngine {
 
     /// Last assistant text of a child run, capped for the parent's context.
     fn run_summary(&self, _thread_id: &str, run_id: &str) -> Option<String> {
-        format_run_summary(&load_report_tail(&self.store, run_id)?)
+        let (summary, truncated) = load_report_tail(&self.store, run_id)?;
+        format_run_summary(&summary, truncated)
     }
 
     /// Task JSON with the child's live queue depth, so a steer response cannot
@@ -1515,16 +1516,17 @@ fn effort_config_id(options: &[SessionConfigOption]) -> &'static str {
         .unwrap_or("thought_level")
 }
 
-/// Assistant text of a run, read straight from SQLite and stopped once the
-/// report budget is exceeded: a long run never loads its whole event log.
-fn load_report_tail(store: &Store, run_id: &str) -> Option<String> {
+/// Assistant text of a run, read straight from SQLite newest-first and
+/// stopped once the report budget is filled: a long run never loads its whole
+/// event log. Returns the text and whether older text was dropped.
+fn load_report_tail(store: &Store, run_id: &str) -> Option<(String, bool)> {
     store
         .with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT payload FROM events
                      WHERE run_id = ?1 AND kind = 'agent_message_delta'
-                     ORDER BY seq ASC",
+                     ORDER BY seq DESC",
                 )
                 .map_err(|error| {
                     crate::PultError::store(format!("run_summary prepare: {error}"))
@@ -1532,8 +1534,9 @@ fn load_report_tail(store: &Store, run_id: &str) -> Option<String> {
             let mut rows = stmt
                 .query([run_id])
                 .map_err(|error| crate::PultError::store(format!("run_summary query: {error}")))?;
-            let mut text = String::new();
+            let mut chunks: Vec<String> = Vec::new();
             let mut chars = 0usize;
+            let mut truncated = false;
             while let Some(row) = rows
                 .next()
                 .map_err(|error| crate::PultError::store(format!("run_summary row: {error}")))?
@@ -1541,17 +1544,45 @@ fn load_report_tail(store: &Store, run_id: &str) -> Option<String> {
                 let payload: String = row.get(0).map_err(|error| {
                     crate::PultError::store(format!("run_summary row: {error}"))
                 })?;
-                let delta = serde_json::from_str::<Value>(&payload)
-                    .ok()
-                    .and_then(|value| value["delta"].as_str().map(str::to_string));
-                let Some(delta) = delta else { continue };
-                chars += delta.chars().count();
-                text.push_str(&delta);
-                if chars > REPORT_LIMIT {
-                    break;
+                let Some(value) = serde_json::from_str::<Value>(&payload).ok() else {
+                    continue;
+                };
+                let Some(delta) = value["delta"].as_str() else {
+                    continue;
+                };
+                // A trailing whitespace run in the newest deltas must not eat
+                // the budget and hide the report; internal whitespace stays.
+                let delta = if chunks.is_empty() {
+                    delta.trim_end()
+                } else {
+                    delta
+                };
+                if delta.is_empty() {
+                    continue;
                 }
+                let count = delta.chars().count();
+                if chars + count <= REPORT_LIMIT {
+                    chars += count;
+                    chunks.push(delta.to_string());
+                    continue;
+                }
+                let remaining = REPORT_LIMIT - chars;
+                if remaining > 0 {
+                    // The oldest needed delta is oversized: keep its newest
+                    // suffix at a UTF-8 boundary.
+                    let start = delta
+                        .char_indices()
+                        .rev()
+                        .nth(remaining - 1)
+                        .map(|(index, _)| index)
+                        .unwrap_or(0);
+                    chunks.push(delta[start..].to_string());
+                }
+                truncated = true;
+                break;
             }
-            Ok(text)
+            chunks.reverse();
+            Ok((chunks.concat(), truncated))
         })
         .ok()
 }
@@ -1586,15 +1617,14 @@ fn flatten_options(options: &SessionConfigSelectOptions) -> Vec<Value> {
     }
 }
 
-fn format_run_summary(summary: &str) -> Option<String> {
+fn format_run_summary(summary: &str, truncated: bool) -> Option<String> {
     let summary = summary.trim();
     if summary.is_empty() {
         return None;
     }
-    Some(if summary.chars().count() > REPORT_LIMIT {
+    Some(if truncated {
         format!(
-            "{}\n\n[report truncated; open the child chat for the full transcript]",
-            truncate(summary, REPORT_LIMIT)
+            "\u{2026}{summary}\n\n[report truncated; open the child chat for the full transcript]"
         )
     } else {
         summary.to_string()
@@ -1654,15 +1684,6 @@ fn string_arg(arguments: &Value, key: &str) -> Result<String, String> {
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .ok_or_else(|| format!("{key} is required"))
-}
-
-fn truncate(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(limit).collect();
-    out.push('\u{2026}');
-    out
 }
 
 fn mode_name(mode: PermissionMode) -> String {
@@ -1843,11 +1864,14 @@ mod tests {
 
     #[test]
     fn long_child_report_is_truncated_with_a_marker() {
-        let long = format_run_summary(&"x".repeat(9_000)).unwrap();
+        let long = format_run_summary(&"x".repeat(REPORT_LIMIT), true).unwrap();
         assert!(long.contains("report truncated"));
         assert!(long.len() < 9_000);
-        assert_eq!(format_run_summary("  short  ").as_deref(), Some("short"));
-        assert!(format_run_summary("").is_none());
+        assert_eq!(
+            format_run_summary("  short  ", false).as_deref(),
+            Some("short")
+        );
+        assert!(format_run_summary("", false).is_none());
     }
 
     #[test]
@@ -1915,19 +1939,42 @@ mod tests {
             Some("first second")
         );
 
-        // One oversized turn is cut at the budget instead of being loaded whole.
+        // The exact budget still fits without a truncation marker.
+        push(EventKind::AgentMessageDelta {
+            delta: "ы".repeat(REPORT_LIMIT - "first second".chars().count()),
+        });
+        let exact = engine.run_summary("th-sum", run_id).expect("summary");
+        assert_eq!(exact.chars().count(), REPORT_LIMIT);
+        assert!(!exact.contains("report truncated"));
+
+        // An oversized turn keeps its final deltas in chronological order.
         for _ in 0..3 {
             push(EventKind::AgentMessageDelta {
-                delta: "y".repeat(5_000),
+                delta: "🧪".repeat(5_000),
             });
         }
+        push(EventKind::AgentMessageDelta {
+            delta: "Готово: ".into(),
+        });
+        push(EventKind::AgentMessageDelta {
+            delta: "проверки прошли.".into(),
+        });
         let bounded = engine.run_summary("th-sum", run_id).expect("summary");
-        assert!(bounded.contains("report truncated"));
-        assert!(
-            bounded.chars().count() < 8_500,
-            "{}",
-            bounded.chars().count()
-        );
+        let (body, _) = bounded.split_once("\n\n[report truncated").unwrap();
+        assert!(!body.contains("first second"));
+        assert!(body.ends_with("Готово: проверки прошли."));
+        assert!(body.chars().count() <= REPORT_LIMIT + 1);
+
+        push(EventKind::AgentMessageDelta {
+            delta: format!("{} Финал.", "🧪".repeat(REPORT_LIMIT + 10)),
+        });
+        push(EventKind::AgentMessageDelta {
+            delta: " ".repeat(REPORT_LIMIT + 10),
+        });
+        let bounded = engine.run_summary("th-sum", run_id).expect("summary");
+        let (body, _) = bounded.split_once("\n\n[report truncated").unwrap();
+        assert!(body.ends_with(" Финал."));
+        assert!(body.chars().count() <= REPORT_LIMIT + 1);
     }
 
     #[test]
@@ -1990,12 +2037,4 @@ mod tests {
         assert_eq!(parse_mode("nope"), None);
     }
 
-    #[test]
-    fn truncation_keeps_short_text_and_caps_long_text() {
-        assert_eq!(truncate("short", 10), "short");
-        let long = "x".repeat(20);
-        let cut = truncate(&long, 10);
-        assert_eq!(cut.chars().count(), 11);
-        assert!(cut.ends_with('\u{2026}'));
-    }
 }
