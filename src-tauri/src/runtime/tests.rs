@@ -176,6 +176,73 @@ fn run_record(id: &str, thread_id: &str, status: &str) -> RunRecord {
     }
 }
 
+#[tokio::test]
+async fn automatic_checkpoint_keeps_the_latest_existing_refs_for_its_thread() {
+    let (runtime, _) = mock_runtime();
+    let repo = std::env::temp_dir().join(format!(
+        "pult-checkpoint-retention-{}-{}",
+        std::process::id(),
+        crate::events::now_millis()
+    ));
+    std::fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "base",
+    ]);
+
+    let mut thread = thread_record("checkpoint-owner");
+    thread.workspace = Some(repo.to_string_lossy().into_owned());
+    runtime.store().create_thread(&thread).unwrap();
+    for idx in 0..=34 {
+        let id = format!("retention-{idx}");
+        let mut run = run_record(&id, &thread.id, "done");
+        run.idx = idx;
+        runtime.store().create_run(&run).unwrap();
+        if idx < 32 {
+            git(&["update-ref", &format!("refs/pult/checkpoints/{id}"), "HEAD"]);
+        }
+    }
+    git(&[
+        "update-ref",
+        "refs/pult/checkpoints/restore-fixture",
+        "HEAD",
+    ]);
+
+    runtime.checkpoint_turn(&thread, "retention-34").await;
+    let refs = crate::git::checkpoints_list(&repo).await.unwrap();
+    std::fs::remove_dir_all(&repo).unwrap();
+
+    assert_eq!(refs.len(), 33);
+    assert!(!refs.iter().any(|id| id == "retention-0"));
+    for id in [
+        "retention-1",
+        "retention-31",
+        "retention-34",
+        "restore-fixture",
+    ] {
+        assert!(refs.iter().any(|existing| existing == id), "missing {id}");
+    }
+}
+
 fn task_record(
     id: &str,
     parent_thread_id: &str,

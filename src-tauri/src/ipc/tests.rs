@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::{cap_ui_event_payloads, threads_delete_inner};
 use crate::events::{now_millis, Event, EventKind};
 use crate::runtime::{AgentRuntime, EventSink};
-use crate::store::records::ThreadRecord;
+use crate::store::records::{RunRecord, ThreadRecord};
 use crate::store::Store;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -127,6 +127,42 @@ async fn threads_delete_refuses_dirty_worktree_without_force_and_preserves_threa
     let untracked_keep = wt_keep_dir.join("draft.txt");
     std::fs::write(&untracked_keep, "keep me\n").expect("write untracked");
     seed_worktree_thread(&runtime, "th-keep", &repo.0, wt_keep_name, &wt_keep_dir);
+    seed_worktree_thread(&runtime, "th-other", &repo.0, wt_keep_name, &wt_keep_dir);
+    for (thread_id, run_id) in [("th-keep", "run-keep"), ("th-other", "run-other")] {
+        runtime
+            .store()
+            .create_run(&RunRecord {
+                id: run_id.to_string(),
+                thread_id: thread_id.to_string(),
+                idx: 0,
+                status: "done".to_string(),
+                instance_id: "mock".to_string(),
+                model: None,
+                mode: None,
+                effort: None,
+                started_at: 0,
+                stopped_at: Some(1),
+                stop_reason: None,
+                error: None,
+            })
+            .unwrap();
+        git_sync(
+            &repo.0,
+            &[
+                "update-ref",
+                &format!("refs/pult/checkpoints/{run_id}"),
+                "HEAD",
+            ],
+        );
+    }
+    git_sync(
+        &repo.0,
+        &[
+            "update-ref",
+            "refs/pult/checkpoints/restore-fixture",
+            "HEAD",
+        ],
+    );
 
     let err = threads_delete_inner(&runtime, "th-keep", Some("safe"))
         .await
@@ -140,6 +176,11 @@ async fn threads_delete_refuses_dirty_worktree_without_force_and_preserves_threa
         untracked_keep.exists(),
         "untracked file must still exist after refused safe delete"
     );
+    assert!(crate::git::checkpoints_list(&repo.0)
+        .await
+        .unwrap()
+        .iter()
+        .any(|id| id == "run-keep"));
 
     threads_delete_inner(&runtime, "th-keep", Some("keep"))
         .await
@@ -156,6 +197,9 @@ async fn threads_delete_refuses_dirty_worktree_without_force_and_preserves_threa
         untracked_keep.exists(),
         "untracked file must still exist in keep mode"
     );
+    let mut checkpoints = crate::git::checkpoints_list(&repo.0).await.unwrap();
+    checkpoints.sort_unstable();
+    assert_eq!(checkpoints, ["restore-fixture", "run-other"]);
 
     // force_remove deletes both the thread row and the dirty worktree directory.
     let wt_force_name = "wt-force";

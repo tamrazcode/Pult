@@ -391,6 +391,130 @@ async fn diff_summary_matches_diff_counts_and_changes_patch_hash_on_edit() {
 }
 
 #[tokio::test]
+async fn diff_summary_preserves_object_database_and_index() {
+    let fx = fixture_repo().await;
+    let repo = fx.path();
+    std::fs::write(repo.join("tracked.txt"), "line1\nchanged\nline3\n").unwrap();
+    std::fs::write(repo.join("new.txt"), "fresh untracked content\n").unwrap();
+    let objects = git_sync(repo, &["count-objects", "-v"]);
+    let index = std::fs::read(repo.join(".git").join("index")).unwrap();
+
+    let summary = diff_summary(repo, None).await.unwrap();
+
+    assert_eq!(summary.total_added, 2);
+    assert_eq!(summary.total_removed, 1);
+    assert_eq!(summary.files.len(), 2);
+    assert_eq!(git_sync(repo, &["count-objects", "-v"]), objects);
+    assert_eq!(
+        std::fs::read(repo.join(".git").join("index")).unwrap(),
+        index
+    );
+
+    std::fs::write(repo.join("new.txt"), "FRESH untracked content\n").unwrap();
+    let updated = diff_summary(repo, None).await.unwrap();
+    assert_eq!(updated.total_added, summary.total_added);
+    assert_eq!(updated.files.len(), summary.files.len());
+    for (before, after) in summary.files.iter().zip(&updated.files) {
+        assert_eq!(before.path, after.path);
+        assert_eq!(
+            before.patch_hash != after.patch_hash,
+            before.path == "new.txt"
+        );
+    }
+    assert_eq!(git_sync(repo, &["count-objects", "-v"]), objects);
+
+    git_sync(repo, &["add", "tracked.txt", "new.txt"]);
+    let staged = diff_summary(repo, None).await.unwrap();
+    assert_eq!(staged.files.len(), updated.files.len());
+    for (before, after) in updated.files.iter().zip(&staged.files) {
+        assert_eq!(before.path, after.path);
+        assert_eq!(before.patch_hash, after.patch_hash);
+    }
+}
+
+#[tokio::test]
+async fn diff_summary_lists_a_large_untracked_set_without_writing_objects() {
+    let fx = fixture_repo().await;
+    let repo = fx.path();
+    let dir = repo.join("generated fixtures");
+    std::fs::create_dir(&dir).unwrap();
+    for index in 0..1_000 {
+        std::fs::write(
+            dir.join(format!("untracked-file-with-a-long-name-{index:04}.txt")),
+            "first\nsecond\n",
+        )
+        .unwrap();
+    }
+    let objects = git_sync(repo, &["count-objects", "-v"]);
+
+    let summary = diff_summary(repo, None).await.unwrap();
+
+    assert_eq!(summary.files.len(), 1_000);
+    assert_eq!((summary.total_added, summary.total_removed), (2_000, 0));
+    assert_eq!(git_sync(repo, &["count-objects", "-v"]), objects);
+}
+
+#[tokio::test]
+async fn diff_summary_treats_recreated_deleted_file_as_a_worktree_edit() {
+    let fx = fixture_repo().await;
+    let repo = fx.path();
+    git_sync(repo, &["rm", "--cached", "tracked.txt"]);
+    assert!(diff_summary(repo, None).await.unwrap().files.is_empty());
+    std::fs::write(repo.join("tracked.txt"), "line1\nreplacement\nline3\n").unwrap();
+
+    let summary = diff_summary(repo, None).await.unwrap();
+    assert_eq!(summary.files.len(), 1);
+    let file = &summary.files[0];
+    assert_eq!(file.path, "tracked.txt");
+    assert_eq!(file.status, "modified");
+    assert_eq!((file.added, file.removed), (1, 1));
+}
+
+#[tokio::test]
+async fn aborting_index_owner_removes_scratch_index_and_lock() {
+    let fx = fixture_repo().await;
+    let repo = fx.path().to_path_buf();
+    let (ready, paths) = tokio::sync::oneshot::channel();
+    let owner = tokio::spawn(async move {
+        let scratch = super::temp_index_for(&repo).await.unwrap();
+        let index = scratch.path().to_path_buf();
+        let lock = index.with_extension("lock");
+        std::fs::write(&lock, "test lock").unwrap();
+        ready.send((index, lock)).unwrap();
+        std::future::pending::<()>().await;
+        drop(scratch);
+    });
+
+    let (index, lock) = paths.await.unwrap();
+    assert!(index.is_file());
+    assert!(lock.is_file());
+    owner.abort();
+    assert!(owner.await.unwrap_err().is_cancelled());
+    assert!(!index.exists());
+    assert!(!lock.exists());
+    assert!(fx.path().join(".git").join("index").is_file());
+}
+
+#[tokio::test]
+async fn linked_worktree_exclude_uses_shared_git_directory() {
+    let fx = fixture_repo().await;
+    let linked = fixture_root();
+    let path = linked.path().join("checkout");
+    git_sync(
+        fx.path(),
+        &["worktree", "add", "-q", "--detach", path.to_str().unwrap()],
+    );
+    assert!(path.join(".git").is_file());
+
+    super::ensure_pult_ignored(&path).await.unwrap();
+    std::fs::create_dir(path.join(".pult")).unwrap();
+    std::fs::write(path.join(".pult").join("local.txt"), "local").unwrap();
+
+    let status = git_sync(&path, &["status", "--porcelain", "-uall"]);
+    assert!(status.is_empty(), "{status}");
+}
+
+#[tokio::test]
 async fn diff_summary_works_on_no_head_repo() {
     let fx = fixture_root();
     git_sync(fx.path(), &["init", "-q", "-b", "main"]);
@@ -580,6 +704,22 @@ async fn worktree_remove_preserves_untracked_file_unless_forced() {
 
     worktree_remove(fx.path(), &name, true).await.unwrap();
     assert!(!wt_path.exists(), "worktree removed when force=true");
+}
+
+#[tokio::test]
+async fn deleting_checkpoint_batch_does_not_follow_symbolic_refs() {
+    let fx = fixture_repo().await;
+    let repo = fx.path();
+    let retained = "refs/pult/checkpoints/retained";
+    let alias = "refs/pult/checkpoints/z-alias";
+    git_sync(repo, &["update-ref", retained, "HEAD"]);
+    git_sync(repo, &["symbolic-ref", alias, retained]);
+
+    super::delete_checkpoint_refs(repo, &["a-absent".into(), "z-alias".into()])
+        .await
+        .unwrap();
+
+    assert_eq!(checkpoints_list(repo).await.unwrap(), ["retained"]);
 }
 
 #[tokio::test]

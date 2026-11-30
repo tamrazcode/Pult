@@ -145,7 +145,7 @@
   - **Суть:** 40-мс батчи `agent_message_delta`/`agent_thought_delta` навсегда лежат в `events` десятками тысяч мелких строк; при открытии треда они 3 раза перегоняются через `serde_json::Value`/`to_string` под локом БД, а при превышении 16 МБ `images.retain(|i| i.data.len() <= 4096)` молча удаляет пользовательские картинки из истории.
   - **Решение:** Склеивать подряд идущие дельты в одно событие при завершении run (`finalize_run`); оценивать размер полей без `to_string`; хранить картинки файлами в `~/.pult/attachments/` (с лимитом 10 МБ на входе в `read_picked_attachment`) вместо гигабайтного base64 внутри `events.payload`.
 
-- [ ] **P1-4. Убрать запись блобов в `.git/objects` при `diff_summary` и утечки `git`-процессов / `refs/pult/checkpoints/*`**
+- [x] **P1-4. Убрать запись блобов в `.git/objects` при `diff_summary` и утечки `git`-процессов / `refs/pult/checkpoints/*`**
   - **Где:** [src-tauri/src/git/mod.rs](../src-tauri/src/git/mod.rs) (`L165-192`, `L430-468`, `L995-1016`, `L1070-1187`).
   - **Суть:** `git add -A .` даже с временным `GIT_INDEX_FILE` хеширует и пишет все неотслеживаемые файлы в реальную `.git/objects` при каждом обновлении диффа; команды `git` запускаются без `.kill_on_drop(true)` и без RAII-удаления `%TEMP%\pult-index-*`; `ensure_pult_ignored` ломается на связанных worktree/submodule (где `.git` — файл); ветки `refs/pult/checkpoints/*` никогда не чистятся.
   - **Решение:** Заменить `git add -A .` в `diff_summary` на `git diff --numstat` + `git status --porcelain -z -uall`, включить `kill_on_drop(true)` и `Drop`-гард индекса, искать `info/exclude` через `git rev-parse --git-path info/exclude`, удалять старые чекпоинты при удалении треда и ограничивать их число на тред.

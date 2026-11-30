@@ -35,6 +35,10 @@ use crate::store::Store;
 /// Delegation lineage depth cap for the cold permission-mode lookup.
 const MAX_PERMISSION_LINEAGE_DEPTH: u8 = 8;
 
+/// Automatic checkpoint refs kept per thread; older refs are pruned after a
+/// successful capture so a long thread cannot grow its repo forever.
+const CHECKPOINT_REFS_PER_THREAD: usize = 32;
+
 /// Event fan-out seam: the production sink is the Tauri app handle; tests
 /// record emissions in memory. Payloads are serialized once here. `notify`
 /// posts an OS notification when the window is unfocused (В§5.5); the focus
@@ -648,6 +652,24 @@ fn workspace_key(root: &Path) -> String {
     clean_verbatim(root.to_path_buf())
         .to_string_lossy()
         .into_owned()
+}
+
+/// Repository holding a thread's checkpoint refs: the recorded main repo for a
+/// linked worktree (it survives the worktree removal), else its workspace.
+pub(crate) fn checkpoint_repo(thread: &ThreadRecord) -> Option<PathBuf> {
+    thread
+        .main_repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            thread
+                .workspace
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .map(PathBuf::from)
 }
 
 impl AgentRuntime {
@@ -2675,15 +2697,78 @@ impl AgentRuntime {
         let Some(workspace) = thread.workspace.clone() else {
             return;
         };
-        // A wedged git must not pin the thread (and its queue) forever.
-        let capture =
-            crate::git::checkpoint(Path::new(&workspace), run_id);
-        match tokio::time::timeout(std::time::Duration::from_secs(60), capture).await {
-            Ok(Ok(_)) => {}
+        let repo = checkpoint_repo(thread).unwrap_or_else(|| PathBuf::from(&workspace));
+        // One budget for capture plus retention: a wedged git must not pin the
+        // thread (and its queue) for longer than the old capture timeout.
+        let work = async {
+            crate::git::checkpoint(Path::new(&workspace), run_id).await?;
+            let runs = match self.store.list_runs(&thread.id) {
+                Ok(runs) => runs,
+                Err(err) => {
+                    // Unknown ownership: never delete a ref on a failed read.
+                    tracing::warn!(target: "pult::runtime", thread_id = %thread.id,
+                        run_id = %run_id, error = %err,
+                        "checkpoint retention skipped: run list failed");
+                    return Ok::<(), crate::PultError>(());
+                }
+            };
+            // A delete may have finished while the capture was in flight: the
+            // FK cascade removed the runs, so the ref just written is an orphan.
+            if !runs.iter().any(|run| run.id == run_id) {
+                if let Err(err) =
+                    crate::git::delete_checkpoint_refs(&repo, &[run_id.to_string()]).await
+                {
+                    tracing::info!(target: "pult::runtime", run_id = %run_id,
+                        error = %err, "orphan checkpoint ref cleanup skipped");
+                }
+                return Ok::<(), crate::PultError>(());
+            }
+            self.prune_checkpoint_refs(&thread.id, &runs, &repo).await;
+            Ok::<(), crate::PultError>(())
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(60), work).await {
+            Ok(Ok(())) => {}
             Ok(Err(err)) => tracing::info!(target: "pult::runtime", run_id = %run_id,
                 error = %err, "checkpoint skipped"),
             Err(_) => tracing::warn!(target: "pult::runtime", run_id = %run_id,
                 "checkpoint timed out; the next turn is released"),
+        }
+    }
+
+    /// Keeps the newest existing checkpoint refs of one thread. Only run ids
+    /// persisted for this thread are candidates, so refs of other threads and
+    /// manual/restore refs are never touched.
+    async fn prune_checkpoint_refs(&self, thread_id: &str, runs: &[RunRecord], repo: &Path) {
+        if runs.len() <= CHECKPOINT_REFS_PER_THREAD {
+            return;
+        }
+        let existing: std::collections::HashSet<String> =
+            match crate::git::checkpoints_list(repo).await {
+                Ok(refs) => refs.into_iter().collect(),
+                Err(err) => {
+                    tracing::info!(target: "pult::runtime", thread_id = %thread_id,
+                        error = %err, "checkpoint retention skipped");
+                    return;
+                }
+            };
+        let mut remaining = CHECKPOINT_REFS_PER_THREAD;
+        let mut stale = Vec::new();
+        for run in runs.iter().rev() {
+            if !existing.contains(&run.id) {
+                continue;
+            }
+            if remaining > 0 {
+                remaining -= 1;
+            } else {
+                stale.push(run.id.clone());
+            }
+        }
+        if stale.is_empty() {
+            return;
+        }
+        if let Err(err) = crate::git::delete_checkpoint_refs(repo, &stale).await {
+            tracing::warn!(target: "pult::runtime", thread_id = %thread_id,
+                error = %err, "checkpoint retention prune failed");
         }
     }
 }

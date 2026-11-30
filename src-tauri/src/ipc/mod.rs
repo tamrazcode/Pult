@@ -687,7 +687,41 @@ async fn threads_delete_inner(
             }
         }
     }
-    runtime.store().delete_thread(thread_id)?;
+    // Ref ownership is read in the same blocking hop as the row delete, just
+    // before the FK cascade: cancellation and worktree cleanup above can take
+    // seconds, and the snapshot only needs the persisted rows being removed.
+    let checkpoint_refs = {
+        let runtime = Arc::clone(runtime);
+        let thread_id = thread_id.to_string();
+        let mut thread_ids = vec![thread_id.clone()];
+        thread_ids.extend(descendants);
+        run_blocking("threads_delete_checkpoint_refs", move || {
+            let refs = owned_checkpoint_refs(&runtime, &thread_ids);
+            runtime.store().delete_thread(&thread_id)?;
+            Ok(refs)
+        })
+        .await?
+    };
+    // Refs go only after the row deletion committed: a refused safe delete
+    // must keep the checkpoints reachable. Best effort and bounded so a wedged
+    // git lock cannot hang the IPC delete.
+    let cleanup = async {
+        for (repo, run_ids) in checkpoint_refs {
+            if let Err(err) = crate::git::delete_checkpoint_refs(&repo, &run_ids).await {
+                if err.code() != "git.not_a_repo" {
+                    tracing::warn!(target: "pult::ipc", repo = %repo.display(),
+                        error = %err, "checkpoint ref cleanup failed; deleting anyway");
+                }
+            }
+        }
+    };
+    if tokio::time::timeout(std::time::Duration::from_secs(10), cleanup)
+        .await
+        .is_err()
+    {
+        tracing::warn!(target: "pult::ipc", thread_id = %thread_id,
+            "checkpoint ref cleanup timed out; deleting anyway");
+    }
     let _ = runtime
         .store()
         .delete_setting(&format!("thread_mode:{thread_id}"));
@@ -695,6 +729,49 @@ async fn threads_delete_inner(
         .store()
         .delete_setting(&format!("thread_config:{thread_id}"));
     Ok(())
+}
+
+/// Checkpoint refs owned by a thread tree, grouped by repository. Run ids come
+/// from the store, so unmanaged/manual refs in the same repo are not included.
+fn owned_checkpoint_refs(
+    runtime: &AgentRuntime,
+    thread_ids: &[String],
+) -> Vec<(std::path::PathBuf, Vec<String>)> {
+    let mut repos: std::collections::HashMap<
+        std::path::PathBuf,
+        std::collections::BTreeSet<String>,
+    > = std::collections::HashMap::new();
+    for thread_id in thread_ids {
+        let thread = match runtime.store().get_thread(thread_id) {
+            Ok(thread) => thread,
+            Err(err) => {
+                // A descendant may have been deleted concurrently; log it
+                // instead of silently losing the ownership check.
+                tracing::info!(target: "pult::ipc", thread_id = %thread_id, error = %err,
+                    "checkpoint ref cleanup: thread lookup failed; skipping");
+                continue;
+            }
+        };
+        let Some(repo) = crate::runtime::checkpoint_repo(&thread) else {
+            continue;
+        };
+        let runs = match runtime.store().list_runs(thread_id) {
+            Ok(runs) => runs,
+            Err(err) => {
+                tracing::warn!(target: "pult::ipc", thread_id = %thread_id, error = %err,
+                    "checkpoint ref cleanup: run lookup failed; skipping");
+                continue;
+            }
+        };
+        repos
+            .entry(repo)
+            .or_default()
+            .extend(runs.into_iter().map(|run| run.id));
+    }
+    repos
+        .into_iter()
+        .map(|(repo, run_ids)| (repo, run_ids.into_iter().collect()))
+        .collect()
 }
 
 /// Queue-aware send: starts a run, or stores the message in the thread's

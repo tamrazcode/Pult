@@ -9,9 +9,12 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
 
 use crate::events::now_millis;
 use crate::PultError;
+
+mod diff_summary;
 
 /// Temp-index counter so concurrent diffs never share a scratch file.
 static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -137,15 +140,25 @@ fn internal(message: impl Into<String>) -> PultError {
     PultError::internal(message)
 }
 
+/// Base `git` command: no console window, no optional locks, and killed if the
+/// awaiting future is cancelled (dropped).
+fn git_command(dir: &Path, index_file: Option<&Path>) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("git");
+    hide_console(&mut cmd);
+    cmd.current_dir(dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .kill_on_drop(true);
+    if let Some(idx) = index_file {
+        cmd.env("GIT_INDEX_FILE", idx);
+    }
+    cmd
+}
+
 /// `git commit` reports "nothing to commit" on *stdout*, so both streams are
 /// folded into the failure detail.
 async fn run_commit(repo: &Path, message: &str) -> Result<String, PultError> {
-    let mut cmd = tokio::process::Command::new("git");
-    hide_console(&mut cmd);
-    cmd.args(["commit", "-m", message])
-        .current_dir(repo)
-        .env("GIT_OPTIONAL_LOCKS", "0");
-    let out = cmd
+    let out = git_command(repo, None)
+        .args(["commit", "-m", message])
         .output()
         .await
         .map_err(|e| internal(format!("git spawn failed: {e}")))?;
@@ -167,15 +180,8 @@ async fn git_run(
     args: &[std::ffi::OsString],
     index_file: Option<&Path>,
 ) -> Result<String, PultError> {
-    let mut cmd = tokio::process::Command::new("git");
-    hide_console(&mut cmd);
-    cmd.args(args)
-        .current_dir(dir)
-        .env("GIT_OPTIONAL_LOCKS", "0");
-    if let Some(idx) = index_file {
-        cmd.env("GIT_INDEX_FILE", idx);
-    }
-    let out = cmd
+    let out = git_command(dir, index_file)
+        .args(args)
         .output()
         .await
         .map_err(|e| internal(format!("git spawn failed: {e}")))?;
@@ -194,6 +200,48 @@ async fn git_run(
 async fn git(dir: &Path, args: &[&str], index_file: Option<&Path>) -> Result<String, PultError> {
     let owned: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
     git_run(dir, &owned, index_file).await
+}
+
+/// Like `git`, but writes a small bounded stdin payload (plumbing such as
+/// `update-ref --stdin`). Stdout/stderr are drained concurrently with the
+/// write so no pipe can deadlock; stdin is closed once the write completes.
+async fn git_with_input(
+    repo: &Path,
+    args: &[&str],
+    index_file: Option<&Path>,
+    input: &[u8],
+) -> Result<String, PultError> {
+    let mut cmd = git_command(repo, index_file);
+    cmd.args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| internal(format!("git spawn failed: {e}")))?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let write = async move {
+        stdin
+            .write_all(input)
+            .await
+            .map_err(|e| internal(format!("git stdin write failed: {e}")))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| internal(format!("git stdin flush failed: {e}")))?;
+        drop(stdin); // EOF for git
+        Ok::<(), PultError>(())
+    };
+    let wait = child.wait_with_output();
+    let (written, output) = tokio::join!(write, wait);
+    let out = output.map_err(|e| internal(format!("git wait failed: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(internal(format!("git {} failed: {stderr}", args.join(" "))));
+    }
+    // Prefer git's own failure detail above; a write error on success is real.
+    written?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// True when `dir` sits inside a git work tree.
@@ -222,33 +270,58 @@ pub async fn resolve_repo(dir: &Path) -> Result<PathBuf, PultError> {
     Ok(top)
 }
 
+/// Scratch index owned by one operation. Dropping it — success, error or
+/// cancellation — removes the scratch file and any git lock left beside it.
+struct TempIndex {
+    path: PathBuf,
+}
+
+impl TempIndex {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let mut lock = self.path.clone().into_os_string();
+        lock.push(".lock");
+        let _ = std::fs::remove_file(PathBuf::from(lock));
+    }
+}
+
 /// Scratch index: copy of the real index, or an empty one when the repo has
 /// no index yet (fresh `git init` with nothing staged).
-async fn temp_index_for(repo: &Path) -> Result<(PathBuf, bool), PultError> {
+async fn temp_index_for(repo: &Path) -> Result<TempIndex, PultError> {
     let git_dir_raw = git(repo, &["rev-parse", "--absolute-git-dir"], None).await?;
     let git_dir = PathBuf::from(git_dir_raw.trim());
     let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temp = std::env::temp_dir().join(format!(
-        "pult-index-{}-{}-{seq}",
-        std::process::id(),
-        now_millis()
-    ));
+    // Guard first: cancellation while the scratch file is being created must
+    // still clean up the file.
+    let temp = TempIndex {
+        path: std::env::temp_dir().join(format!(
+            "pult-index-{}-{}-{seq}",
+            std::process::id(),
+            now_millis()
+        )),
+    };
     let real = git_dir.join("index");
-    let copied = real.exists();
-    if copied {
-        tokio::fs::copy(&real, &temp)
-            .await
-            .map_err(|e| internal(format!("copy scratch index: {e}")))?;
-    } else {
-        let owned: Vec<std::ffi::OsString> =
-            ["read-tree", "--empty"].iter().map(Into::into).collect();
-        git_run(repo, &owned, Some(&temp)).await?;
+    if real.exists() {
+        // Copy on the blocking pool. The guard moves into the closure, so a
+        // cancelled await cannot drop it while the copy is still running; on
+        // success it comes back and keeps owning the scratch file.
+        return tokio::task::spawn_blocking(move || {
+            std::fs::copy(&real, temp.path())
+                .map(|_| temp)
+                .map_err(|e| internal(format!("copy scratch index: {e}")))
+        })
+        .await
+        .map_err(|e| internal(format!("copy scratch index task failed: {e}")))?;
     }
-    Ok((temp, copied))
-}
-
-async fn drop_temp_index(temp: &Path) {
-    let _ = tokio::fs::remove_file(temp).await;
+    let owned: Vec<std::ffi::OsString> = ["read-tree", "--empty"].iter().map(Into::into).collect();
+    git_run(repo, &owned, Some(temp.path())).await?;
+    Ok(temp)
 }
 
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -424,47 +497,11 @@ fn parse_summary(
     })
 }
 
-/// Metadata-only changed files (no patch bodies). Runs `git add -A` on a
-/// throwaway index so staged, unstaged and untracked files all appear, then
-/// reads `--numstat` and `--raw` blob SHAs only.
+/// Metadata-only changed files (no patch bodies). The projection lives in
+/// `diff_summary`: it reads untracked paths from status and never writes the
+/// user's index or object database.
 pub async fn diff_summary(dir: &Path, base: Option<&str>) -> Result<GitDiffSummary, PultError> {
-    let repo = resolve_repo(dir).await?;
-    let (base_arg, reported_base) = effective_base(&repo, base).await?;
-    let (temp, _copied) = temp_index_for(&repo).await?;
-    let result = async {
-        git(&repo, &["add", "-A", "."], Some(&temp)).await?;
-        let numstat = git(
-            &repo,
-            &[
-                "diff",
-                "--cached",
-                "--numstat",
-                "--no-renames",
-                "-z",
-                &base_arg,
-            ],
-            Some(&temp),
-        )
-        .await?;
-        let raw = git(
-            &repo,
-            &[
-                "diff",
-                "--cached",
-                "--raw",
-                "--no-abbrev",
-                "--no-renames",
-                "-z",
-                &base_arg,
-            ],
-            Some(&temp),
-        )
-        .await?;
-        parse_summary(&repo, &reported_base, &numstat, &raw)
-    }
-    .await;
-    drop_temp_index(&temp).await;
-    result
+    diff_summary::summarize(dir, base).await
 }
 
 /// One file's byte-exact patch, fetched lazily when its row is expanded.
@@ -473,43 +510,36 @@ pub async fn diff_file(dir: &Path, path: &str, base: Option<&str>) -> Result<Dif
     let repo_rel = validate_repo_relative_path(&repo, path)?;
     let path_arg = path.to_string();
     let (base_arg, _reported_base) = effective_base(&repo, base).await?;
-    let (temp, _copied) = temp_index_for(&repo).await?;
-    let result = async {
-        if repo_rel.exists() {
-            git(&repo, &["add", "-N", "--", &path_arg], Some(&temp)).await?;
-        }
-        let raw = git(
-            &repo,
-            &[
-                "diff",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-renames",
-                &base_arg,
-                "--",
-                &path_arg,
-            ],
-            Some(&temp),
-        )
-        .await?;
-        parse_diff_files(&raw)
-            .into_iter()
-            .next()
-            .ok_or_else(|| git_err("git.not_found", format!("no diff for {path}")))
+    let temp = temp_index_for(&repo).await?;
+    if repo_rel.exists() {
+        git(&repo, &["add", "-N", "--", &path_arg], Some(temp.path())).await?;
     }
-    .await;
-    drop_temp_index(&temp).await;
-    result
+    let raw = git(
+        &repo,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-renames",
+            &base_arg,
+            "--",
+            &path_arg,
+        ],
+        Some(temp.path()),
+    )
+    .await?;
+    parse_diff_files(&raw)
+        .into_iter()
+        .next()
+        .ok_or_else(|| git_err("git.not_found", format!("no diff for {path}")))
 }
 
 /// Worktree-vs-HEAD diff rendered by git itself through a scratch index, so
 /// untracked files appear and the bytes match `git diff` exactly.
 pub async fn diff(dir: &Path, base: Option<&str>) -> Result<GitDiff, PultError> {
     let repo = resolve_repo(dir).await?;
-    let (temp, _copied) = temp_index_for(&repo).await?;
-    let result = diff_with_temp_index(&repo, &temp, base).await;
-    drop_temp_index(&temp).await;
-    result
+    let temp = temp_index_for(&repo).await?;
+    diff_with_temp_index(&repo, temp.path(), base).await
 }
 
 async fn diff_with_temp_index(
@@ -831,13 +861,8 @@ pub async fn push(dir: &Path) -> Result<PushOutcome, PultError> {
     } else {
         vec!["push".into(), "-u".into(), "origin".into(), "HEAD".into()]
     };
-    let owned: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
-    let mut cmd = tokio::process::Command::new("git");
-    hide_console(&mut cmd);
-    cmd.args(&owned)
-        .current_dir(&repo)
-        .env("GIT_OPTIONAL_LOCKS", "0");
-    let out = cmd
+    let out = git_command(&repo, None)
+        .args(&args)
         .output()
         .await
         .map_err(|e| internal(format!("git push spawn: {e}")))?;
@@ -876,7 +901,8 @@ pub async fn pr_create(dir: &Path, title: &str, body: &str) -> Result<PrOutcome,
     let mut cmd = tokio::process::Command::new(gh_program());
     hide_console(&mut cmd);
     cmd.args(["pr", "create", "--title", title, "--body", body])
-        .current_dir(&repo);
+        .current_dir(&repo)
+        .kill_on_drop(true);
     let out = cmd
         .output()
         .await
@@ -908,6 +934,7 @@ pub async fn gh_available() -> bool {
     hide_console(&mut gh_cmd);
     gh_cmd
         .arg("--version")
+        .kill_on_drop(true)
         .output()
         .await
         .map(|o| o.status.success())
@@ -991,27 +1018,57 @@ pub async fn worktree_create(repo_dir: &Path, name: &str) -> Result<WorktreeOutc
 }
 
 /// `.pult/` stays invisible to `git status`/`add` via the repo-local exclude
-/// file (never touches the user's `.gitignore`).
+/// file (never touches the user's `.gitignore`). `--git-path` resolves the
+/// right file for linked worktrees and submodules; the output may be relative
+/// (normal repo) or absolute (linked worktree).
 async fn ensure_pult_ignored(repo: &Path) -> Result<(), PultError> {
-    let info_dir = repo.join(".git").join("info");
-    tokio::fs::create_dir_all(&info_dir)
-        .await
-        .map_err(|e| internal(format!("create .git/info: {e}")))?;
-    let exclude = info_dir.join("exclude");
-    let existing = tokio::fs::read_to_string(&exclude)
-        .await
-        .unwrap_or_default();
-    if existing.lines().any(|l| l.trim() == ".pult/") {
+    let raw = git(repo, &["rev-parse", "--git-path", "info/exclude"], None).await?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(internal(
+            "git rev-parse --git-path info/exclude printed no path",
+        ));
+    }
+    let resolved = Path::new(raw);
+    let exclude = if resolved.is_absolute() {
+        resolved.to_path_buf()
+    } else {
+        repo.join(resolved)
+    };
+    if let Some(parent) = exclude.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| internal(format!("create {}: {e}", parent.display())))?;
+    }
+    let existing = match tokio::fs::read(&exclude).await {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => return Err(internal(format!("read {}: {err}", exclude.display()))),
+    };
+    if String::from_utf8_lossy(&existing)
+        .lines()
+        .any(|line| line.trim() == ".pult/")
+    {
         return Ok(());
     }
-    let mut content = existing;
-    if !content.is_empty() && !content.ends_with('\n') {
-        content.push('\n');
+    let mut payload = Vec::with_capacity(7);
+    if !existing.is_empty() && !existing.ends_with(b"\n") {
+        payload.push(b'\n');
     }
-    content.push_str(".pult/\n");
-    tokio::fs::write(&exclude, content)
+    payload.extend_from_slice(b".pult/\n");
+    // Append instead of rewriting: existing bytes (even non-UTF-8) survive.
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&exclude)
         .await
-        .map_err(|e| internal(format!("write .git/info/exclude: {e}")))?;
+        .map_err(|e| internal(format!("open {}: {e}", exclude.display())))?;
+    file.write_all(&payload)
+        .await
+        .map_err(|e| internal(format!("write {}: {e}", exclude.display())))?;
+    file.flush()
+        .await
+        .map_err(|e| internal(format!("write {}: {e}", exclude.display())))?;
     Ok(())
 }
 
@@ -1116,10 +1173,8 @@ pub async fn worktree_remove(repo_dir: &Path, name: &str, force: bool) -> Result
 pub async fn checkpoint(dir: &Path, run_id: &str) -> Result<String, PultError> {
     validate_run_id(run_id)?;
     let repo = resolve_repo(dir).await?;
-    let (temp, _copied) = temp_index_for(&repo).await?;
-    let outcome = checkpoint_with_temp_index(&repo, &temp, run_id).await;
-    drop_temp_index(&temp).await;
-    outcome
+    let temp = temp_index_for(&repo).await?;
+    checkpoint_with_temp_index(&repo, temp.path(), run_id).await
 }
 
 async fn checkpoint_with_temp_index(
@@ -1204,6 +1259,35 @@ pub fn validate_run_id(run_id: &str) -> Result<(), PultError> {
     {
         return Err(invalid());
     }
+    Ok(())
+}
+
+/// Deletes exactly the checkpoint refs for the supplied, ownership-confirmed
+/// run ids in one batched `update-ref --stdin`. Missing refs are a no-op;
+/// an empty list never spawns git. `no-deref` keeps a hostile symref from
+/// deleting its target.
+pub async fn delete_checkpoint_refs(repo: &Path, run_ids: &[String]) -> Result<(), PultError> {
+    if run_ids.is_empty() {
+        return Ok(());
+    }
+    let mut refs = std::collections::BTreeSet::new();
+    for run_id in run_ids {
+        validate_run_id(run_id)?;
+        refs.insert(format!("refs/pult/checkpoints/{run_id}"));
+    }
+    let mut input = String::new();
+    for target in &refs {
+        input.push_str("delete ");
+        input.push_str(target);
+        input.push('\n');
+    }
+    git_with_input(
+        repo,
+        &["update-ref", "--no-deref", "--stdin"],
+        None,
+        input.as_bytes(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -1395,17 +1479,14 @@ pub async fn checkpoint_restore(dir: &Path, run_id: &str) -> Result<String, Pult
 
     // Scratch index first: if it cannot be built (e.g. a copied index in a
     // merge-conflict state) the worktree is still untouched.
-    let (temp, _copied) = temp_index_for(&repo).await?;
+    let temp = temp_index_for(&repo).await?;
 
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let backup_id = format!("restore-{stamp}");
-    if let Err(err) = checkpoint_with_temp_index(&repo, &temp, &backup_id).await {
-        drop_temp_index(&temp).await;
-        return Err(err);
-    }
+    checkpoint_with_temp_index(&repo, temp.path(), &backup_id).await?;
 
     let stale: Vec<String> = worktree
         .difference(&tree)
@@ -1421,7 +1502,6 @@ pub async fn checkpoint_restore(dir: &Path, run_id: &str) -> Result<String, Pult
             continue;
         };
         if meta.is_dir() && !meta.file_type().is_symlink() {
-            drop_temp_index(&temp).await;
             return Err(internal(format!(
                 "restore refuses to remove directory {}",
                 abs.display()
@@ -1455,12 +1535,18 @@ pub async fn checkpoint_restore(dir: &Path, run_id: &str) -> Result<String, Pult
     }
 
     if failure.is_none() {
-        if let Err(err) = git(&repo, &["read-tree", &target], Some(&temp)).await {
+        if let Err(err) = git(&repo, &["read-tree", &target], Some(temp.path())).await {
             failure = Some(err);
         }
     }
     if failure.is_none() && !tree.is_empty() {
-        if let Err(err) = git(&repo, &["checkout-index", "--all", "--force"], Some(&temp)).await {
+        if let Err(err) = git(
+            &repo,
+            &["checkout-index", "--all", "--force"],
+            Some(temp.path()),
+        )
+        .await
+        {
             failure = Some(err);
         }
     }
@@ -1478,7 +1564,6 @@ pub async fn checkpoint_restore(dir: &Path, run_id: &str) -> Result<String, Pult
         if rollback_error.is_none() {
             let _ = tokio::fs::remove_dir_all(&quarantine).await;
         }
-        drop_temp_index(&temp).await;
         return Err(match rollback_error {
             Some(detail) => internal(format!(
                 "restore failed and could not put files back ({detail}); copies are in {}",
@@ -1492,7 +1577,6 @@ pub async fn checkpoint_restore(dir: &Path, run_id: &str) -> Result<String, Pult
         prune_empty_parents(&repo, abs).await;
     }
     let _ = tokio::fs::remove_dir_all(&quarantine).await;
-    drop_temp_index(&temp).await;
     Ok(backup_id)
 }
 
