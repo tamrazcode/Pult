@@ -104,10 +104,7 @@ impl OrchestratorEngine {
             }
             "background_status" => self.background_status(scope, run_id, arguments),
             "cancel_background" => self.cancel_background(scope, arguments),
-            "update_plan" => {
-                let run_id = run_id.ok_or("update_plan needs an active run")?;
-                self.update_plan(run_id, arguments)
-            }
+            "update_plan" => self.update_plan(scope, run_id, arguments),
             "ask_user" => {
                 let run_id = run_id.ok_or("ask_user needs an active run")?;
                 self.ask_user(scope, run_id, arguments).await
@@ -341,7 +338,12 @@ impl OrchestratorEngine {
         Ok(json!({ "cancelled": cancelled, "job": job }))
     }
 
-    fn update_plan(&self, run_id: &str, arguments: &Value) -> Result<Value, String> {
+    fn update_plan(
+        &self,
+        scope: &McpScope,
+        run_id: Option<&str>,
+        arguments: &Value,
+    ) -> Result<Value, String> {
         let runtime = self.runtime()?;
         let raw_steps = arguments
             .get("steps")
@@ -379,7 +381,9 @@ impl OrchestratorEngine {
             });
         }
         let count = entries.len();
-        runtime.publish_plan(run_id, entries)?;
+        // A plan is thread UI state, not turn state: allow the finishing call
+        // after the run already ended, targeting the thread's newest run.
+        runtime.publish_plan(&scope.thread_id, run_id, entries)?;
         Ok(json!({ "ok": true, "steps": count }))
     }
 

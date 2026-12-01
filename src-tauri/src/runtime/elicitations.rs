@@ -79,19 +79,35 @@ impl AgentRuntime {
     /// the active run's persisted event log and live UI stream.
     pub fn publish_plan(
         self: &Arc<Self>,
-        run_id: &str,
+        thread_id: &str,
+        run_id: Option<&str>,
         entries: Vec<crate::events::PlanEntry>,
     ) -> Result<(), String> {
+        // A plan is thread UI state, not turn state: a finishing update may
+        // arrive after the run ended. Persist to the active run when the id is
+        // still live, otherwise to the thread's newest run so the latest plan
+        // keeps winning in `latestThreadPlan`.
         let active = {
             let inner = self.inner.lock().expect("runtime lock poisoned");
-            inner.answer_queues.contains_key(run_id) && !inner.cancelling_runs.contains(run_id)
+            run_id
+                .filter(|id| {
+                    inner.answer_queues.contains_key(*id) && !inner.cancelling_runs.contains(*id)
+                })
+                .map(str::to_string)
         };
-        if !active {
-            return Err("run is no longer active".to_string());
-        }
-        let seq = self.store.next_seq(run_id).map_err(|e| e.to_string())?;
-        let event = Event::new(run_id.to_string(), seq, EventKind::Plan { entries });
-        persist_event_batch(self, run_id, vec![event]).map_err(|e| e.to_string())
+        let target = match active {
+            Some(id) => id,
+            None => self
+                .store
+                .list_runs(thread_id)
+                .map_err(|e| e.to_string())?
+                .last()
+                .map(|run| run.id.clone())
+                .ok_or_else(|| "no run for this thread".to_string())?,
+        };
+        let seq = self.store.next_seq(&target).map_err(|e| e.to_string())?;
+        let event = Event::new(target.clone(), seq, EventKind::Plan { entries });
+        persist_event_batch(self, &target, vec![event]).map_err(|e| e.to_string())
     }
 
     /// Surfaces an interactive `ask_user` question over the standard elicitation

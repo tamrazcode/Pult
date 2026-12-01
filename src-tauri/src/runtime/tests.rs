@@ -698,6 +698,48 @@ async fn a_background_command_wakes_the_idle_thread_exactly_once() {
 }
 
 #[tokio::test]
+async fn update_plan_after_the_run_ended_targets_the_newest_run() {
+    let (runtime, _sink) = mock_runtime();
+    runtime.attach_orchestrator();
+    runtime
+        .store()
+        .create_thread(&thread_record("th-plan-late"))
+        .unwrap();
+    runtime
+        .store()
+        .create_run(&run_record("run-plan-late", "th-plan-late", "finished"))
+        .unwrap();
+
+    let scope = crate::orchestrator::McpScope::new("owner-plan", "th-plan-late", 0);
+    let steps = serde_json::json!({
+        "steps": [
+            { "title": "inspect", "status": "completed" },
+            { "title": "release", "status": "completed" }
+        ]
+    });
+    // No active answer queue: the agent's finishing call must still land.
+    let result = runtime
+        .orchestrator
+        .call_tool(&scope, None, "update_plan", &steps)
+        .await
+        .expect("late plan update");
+    assert_eq!(result["steps"], 2);
+
+    let events = runtime
+        .store()
+        .load_events("run-plan-late")
+        .expect("run events");
+    let plans: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            crate::events::EventKind::Plan { entries } => Some(entries.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(plans, vec![2]);
+}
+
+#[tokio::test]
 async fn an_armed_terminal_wakes_the_idle_thread_exactly_once() {
     let (runtime, _sink) = mock_runtime();
     runtime.attach_orchestrator();

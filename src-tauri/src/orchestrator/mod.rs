@@ -12,7 +12,9 @@ pub mod stdio;
 mod tools;
 
 pub use mcp_server::{OrchestratorMcpServer, ORCHESTRATOR_SERVER_NAME};
-pub use tools::{is_read_only_tool, tool_specs, ORCHESTRATOR_TOOL_NAMES};
+pub use tools::{
+    allows_without_active_run, is_read_only_tool, tool_specs, ORCHESTRATOR_TOOL_NAMES,
+};
 
 use std::collections::HashMap;
 use std::future::Future;

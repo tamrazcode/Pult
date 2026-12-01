@@ -28,6 +28,12 @@ pub fn is_read_only_tool(name: &str) -> bool {
     )
 }
 
+/// The plan is thread UI state, not turn state: a finishing `update_plan`
+/// must land after the run already ended.
+pub fn allows_without_active_run(name: &str) -> bool {
+    is_read_only_tool(name) || name == "update_plan"
+}
+
 pub fn tool_specs() -> Value {
     json!([
         {
@@ -277,5 +283,13 @@ mod tests {
         ] {
             assert!(!is_read_only_tool(name), "{name} mutates or waits");
         }
+    }
+
+    #[test]
+    fn update_plan_survives_the_run_end_but_background_does_not() {
+        assert!(allows_without_active_run("update_plan"));
+        assert!(allows_without_active_run("get_task"));
+        assert!(!allows_without_active_run("run_background"));
+        assert!(!allows_without_active_run("delegate_task"));
     }
 }

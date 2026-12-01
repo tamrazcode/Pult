@@ -13,7 +13,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::http1::{read_request, respond, respond_json, HttpReadError, HttpRequest};
 use crate::orchestrator::{
-    is_read_only_tool, tool_specs, McpScope, McpTokenRegistry, OrchestratorHost,
+    allows_without_active_run, tool_specs, McpScope, McpTokenRegistry, OrchestratorHost,
     ORCHESTRATOR_TOOL_NAMES,
 };
 
@@ -187,7 +187,7 @@ async fn call_tool(
     if !ORCHESTRATOR_TOOL_NAMES.contains(&name) {
         return rpc_error(id, -32602, &format!("unknown tool: {name}"));
     }
-    if !is_read_only_tool(name) && !scope.can_orchestrate {
+    if !allows_without_active_run(name) && !scope.can_orchestrate {
         return rpc_error(id, -32003, "orchestration is not allowed for this thread");
     }
     let arguments = params
@@ -199,7 +199,7 @@ async fn call_tool(
     }
 
     let run_id = host.active_run_id(&scope.thread_id);
-    if !is_read_only_tool(name) && run_id.is_none() {
+    if !allows_without_active_run(name) && run_id.is_none() {
         return rpc_error(id, -32004, "no active run for this thread");
     }
 
