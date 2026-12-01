@@ -1332,6 +1332,15 @@ async fn run_turn(task: RunTask) -> Result<(), crate::PultError> {
         // providers_instances_list round-trip.
         emit_process("exited", None);
     }
+    // The agent stays warm: watch direct children that appeared during this
+    // turn so a native background shell can still wake the thread.
+    if can_park {
+        if let Some(pid) = conn.pid() {
+            let created_after =
+                crate::events::now_millis() - turn_started.elapsed().as_millis() as i64;
+            runtime.watch_native_children(&thread_id, pid, created_after);
+        }
+    }
     runtime
         .finalize_run(&run_id, &thread_id, status, &final_reason, failure)
         .await?;

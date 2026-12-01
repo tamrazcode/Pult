@@ -46,6 +46,41 @@ pub struct ProcessNode {
     pub children: Vec<ProcessNode>,
 }
 
+/// Direct OS children of an agent process created during its turn. The agent
+/// harness owns the output; this only feeds the best-effort native wake.
+pub fn direct_children_since(root_pid: u32, created_after_ms: i64) -> Vec<(u32, String)> {
+    let mut system = System::new();
+    system.refresh_processes(ProcessesToUpdate::All, true);
+    system
+        .processes()
+        .iter()
+        .filter(|(_, process)| process.parent().map(|pid| pid.as_u32()) == Some(root_pid))
+        .filter(|(_, process)| (process.start_time() as i64) * 1000 >= created_after_ms - 2_000)
+        .map(|(pid, process)| (pid.as_u32(), process.name().to_string_lossy().into_owned()))
+        .collect()
+}
+
+/// Pids that still exist in a fresh OS snapshot.
+pub fn live_pids(pids: &[u32]) -> std::collections::HashSet<u32> {
+    if pids.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    let mut system = System::new();
+    system.refresh_processes(
+        ProcessesToUpdate::Some(
+            &pids
+                .iter()
+                .map(|pid| Pid::from_u32(*pid))
+                .collect::<Vec<_>>(),
+        ),
+        true,
+    );
+    pids.iter()
+        .copied()
+        .filter(|pid| system.process(Pid::from_u32(*pid)).is_some())
+        .collect()
+}
+
 /// Descendants of this process, `pult-core` first. CPU% becomes meaningful on
 /// the second call (the OS reports usage between two snapshots).
 pub fn process_tree() -> Vec<ProcessNode> {
@@ -226,7 +261,8 @@ pub fn kill_process(pid: u32) -> Result<(), PultError> {
     Ok(())
 }
 
-fn find(nodes: &[ProcessNode], pid: u32) -> Option<&ProcessNode> {    for node in nodes {
+fn find(nodes: &[ProcessNode], pid: u32) -> Option<&ProcessNode> {
+    for node in nodes {
         if node.pid == pid {
             return Some(node);
         }

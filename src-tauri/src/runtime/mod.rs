@@ -326,6 +326,17 @@ struct Inner {
     config_error: Option<String>,
 }
 
+/// A direct child of an agent process that appeared during the run and may
+/// outlive it. Best-effort: the OS tree cannot tell a background command from
+/// an internal helper, so short exits are ignored and an active run wins.
+#[derive(Clone)]
+struct NativeWatch {
+    thread_id: String,
+    pid: u32,
+    name: String,
+    since: std::time::Instant,
+}
+
 pub struct AgentRuntime {
     store: Arc<Store>,
     sink: Arc<dyn EventSink>,
@@ -352,6 +363,10 @@ pub struct AgentRuntime {
     /// Bumped on any custom MCP config change; warm sessions from an older
     /// generation are discarded instead of serving a stale server list.
     pub mcp_generation: std::sync::atomic::AtomicU64,
+    /// Direct children of the agent created during a turn; the ticker wakes
+    /// idle threads when one exits.
+    native_watches: std::sync::Mutex<Vec<NativeWatch>>,
+    native_ticker_started: std::sync::atomic::AtomicBool,
 }
 
 /// One-shot boot gate. The window opens while the MCP gateway and the
@@ -492,6 +507,8 @@ impl AgentRuntime {
             gateway: std::sync::OnceLock::new(),
             readiness: ReadinessGate::new(),
             mcp_generation: std::sync::atomic::AtomicU64::new(0),
+            native_watches: std::sync::Mutex::new(Vec::new()),
+            native_ticker_started: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -536,6 +553,99 @@ impl AgentRuntime {
     /// ACP client terminals the agent runs through Pult.
     pub fn terminals(&self) -> Arc<TerminalRegistry> {
         Arc::clone(&self.inner.lock().expect("runtime lock poisoned").terminals)
+    }
+
+    /// Called at run finalize while the agent stays warm: record direct
+    /// children created during the turn. A ticker wakes the idle thread when
+    /// one exits. Best-effort: a native shell's output stays with the harness.
+    pub fn watch_native_children(
+        self: &Arc<Self>,
+        thread_id: &str,
+        agent_pid: u32,
+        created_after_ms: i64,
+    ) {
+        let children = crate::processes::direct_children_since(agent_pid, created_after_ms);
+        if children.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        {
+            let mut watches = self.native_watches.lock().expect("native watch lock");
+            for (pid, name) in children {
+                if pid == agent_pid || watches.iter().any(|watch| watch.pid == pid) {
+                    continue;
+                }
+                watches.push(NativeWatch {
+                    thread_id: thread_id.to_string(),
+                    pid,
+                    name,
+                    since: now,
+                });
+            }
+        }
+        if !self
+            .native_ticker_started
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let weak = Arc::downgrade(self);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    let Some(runtime) = weak.upgrade() else {
+                        break;
+                    };
+                    runtime.tick_native_watches();
+                }
+            });
+        }
+    }
+
+    fn tick_native_watches(self: &Arc<Self>) {
+        let pids: Vec<u32> = self
+            .native_watches
+            .lock()
+            .expect("native watch lock")
+            .iter()
+            .map(|watch| watch.pid)
+            .collect();
+        if pids.is_empty() {
+            return;
+        }
+        let alive = crate::processes::live_pids(&pids);
+        let now = std::time::Instant::now();
+        let mut exited = Vec::new();
+        {
+            let mut watches = self.native_watches.lock().expect("native watch lock");
+            watches.retain(|watch| {
+                if now.duration_since(watch.since) > std::time::Duration::from_secs(2 * 60 * 60) {
+                    return false;
+                }
+                if alive.contains(&watch.pid) {
+                    return true;
+                }
+                // A helper that dies right at the turn boundary is not a
+                // background command worth waking for.
+                if now.duration_since(watch.since) >= std::time::Duration::from_secs(2) {
+                    exited.push(watch.clone());
+                }
+                false
+            });
+        }
+        for watch in exited {
+            if self.active_run_for(&watch.thread_id).is_some() {
+                continue; // the harness or a user turn already resumed it
+            }
+            if self
+                .store
+                .list_queue(&watch.thread_id)
+                .map(|queue| !queue.is_empty())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            self.orchestrator
+                .wake_native_process(&watch.thread_id, &watch.name, watch.pid);
+        }
     }
 
     pub fn store(&self) -> &Arc<Store> {

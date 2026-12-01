@@ -698,6 +698,40 @@ async fn a_background_command_wakes_the_idle_thread_exactly_once() {
 }
 
 #[tokio::test]
+async fn a_native_process_exit_wakes_the_idle_thread_exactly_once() {
+    let (runtime, _sink) = mock_runtime();
+    runtime.attach_orchestrator();
+    runtime
+        .store()
+        .create_thread(&thread_record("th-native-wake"))
+        .unwrap();
+    runtime
+        .store()
+        .create_run(&run_record(
+            "run-native-parent",
+            "th-native-wake",
+            "finished",
+        ))
+        .unwrap();
+
+    runtime
+        .orchestrator
+        .wake_native_process("th-native-wake", "pnpm", 4242);
+    wait_for(Duration::from_secs(10), || {
+        runtime.store().list_runs("th-native-wake").unwrap().len() >= 2
+    })
+    .await;
+    runtime
+        .orchestrator
+        .wake_native_process("th-native-wake", "pnpm", 4242);
+    assert_eq!(
+        runtime.store().list_runs("th-native-wake").unwrap().len(),
+        2,
+        "one native process exit must produce exactly one wake run"
+    );
+}
+
+#[tokio::test]
 async fn update_plan_after_the_run_ended_targets_the_newest_run() {
     let (runtime, _sink) = mock_runtime();
     runtime.attach_orchestrator();

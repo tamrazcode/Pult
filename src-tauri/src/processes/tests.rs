@@ -32,6 +32,46 @@ fn tree_starts_with_this_process_and_is_not_killable() {
 }
 
 #[test]
+fn direct_children_and_live_pids_track_a_native_child() {
+    #[cfg(windows)]
+    let mut child = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("cmd")
+            .args(["/c", "ping -n 30 127.0.0.1 >nul"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn child")
+    };
+    #[cfg(not(windows))]
+    let mut child = Command::new("sh")
+        .args(["-c", "sleep 30"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn child");
+    let pid = child.id();
+    std::thread::sleep(Duration::from_millis(250));
+
+    let children =
+        super::direct_children_since(std::process::id(), crate::events::now_millis() - 10_000);
+    assert!(
+        children.iter().any(|(child_pid, _)| *child_pid == pid),
+        "native child must be visible: {children:?}"
+    );
+    assert!(super::live_pids(&[pid]).contains(&pid));
+
+    let _ = child.kill();
+    let _ = child.wait();
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(!super::live_pids(&[pid]).contains(&pid));
+}
+
+#[test]
 fn kill_refuses_core_and_foreign_processes() {
     let error = kill_process(std::process::id()).unwrap_err();
     assert_eq!(error.code(), "processes.core");
@@ -147,7 +187,8 @@ fn adopted_children_join_the_kill_on_close_job() {
     let _ = child.wait();
 }
 
-fn find(nodes: &[super::ProcessNode], pid: u32) -> Option<super::ProcessNode> {    for node in nodes {
+fn find(nodes: &[super::ProcessNode], pid: u32) -> Option<super::ProcessNode> {
+    for node in nodes {
         if node.pid == pid {
             return Some(node.clone());
         }
@@ -214,5 +255,8 @@ fn p3_3_unix_kill_process_terminates_process_group_descendants() {
         .map(|s| s.success())
         .unwrap_or(false);
     let _ = std::fs::remove_file(&pid_file);
-    assert!(!alive, "grandchild {grandchild} must terminate with process group {pid}");
+    assert!(
+        !alive,
+        "grandchild {grandchild} must terminate with process group {pid}"
+    );
 }

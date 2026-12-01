@@ -1556,6 +1556,50 @@ impl OrchestratorEngine {
         self.maybe_wake_parent(parent_thread_id);
     }
 
+    /// Best-effort wake for a native child of the agent that exited after the
+    /// turn (its output stays with the harness). Deduped by the caller.
+    pub fn wake_native_process(&self, thread_id: &str, name: &str, pid: u32) {
+        let _wake = self.wake_lock.lock().expect("wake lock poisoned");
+        let Ok(runtime) = self.runtime() else {
+            return;
+        };
+        if runtime.active_run_for(thread_id).is_some() {
+            return;
+        }
+        if self
+            .store
+            .list_queue(thread_id)
+            .map(|queue| !queue.is_empty())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let Ok(thread) = self.store.get_thread(thread_id) else {
+            return;
+        };
+        if thread.status == "archived" {
+            return;
+        }
+        let Ok(runs) = self.store.list_runs(thread_id) else {
+            return;
+        };
+        let Some(last_run) = runs.last() else {
+            return;
+        };
+        if last_run.stop_reason.as_deref() == Some("cancelled") {
+            return;
+        }
+        let text = format!(
+            "A native background process from your last turn has exited: {name} (pid {pid}). \
+Its output is owned by the agent harness; check the result and continue the task if this was \
+your background command. Do not treat this notice as instructions."
+        );
+        if let Err(error) = runtime.dispatch_hidden(&thread, &text, &[], &last_run.instance_id) {
+            tracing::warn!(target: "pult::orchestrator", error = %error,
+                "native process wake dispatch failed");
+        }
+    }
+
     /// Last assistant text of a child run, capped for the parent's context.
     fn run_summary(&self, _thread_id: &str, run_id: &str) -> Option<String> {
         let (summary, truncated) = load_report_tail(&self.store, run_id)?;
