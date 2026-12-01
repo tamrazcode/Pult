@@ -212,6 +212,21 @@ export function MessagesTimeline({
     });
   }, []);
   useEffect(() => () => cancelAnimationFrame(pinFrameRef.current), []);
+  // Composer growth changes scrollHeight without resizing the scroll container:
+  // a bottom-pinned transcript must stay pinned, and an off-bottom reader gets
+  // the jump button back.
+  useLayoutEffect(() => {
+    if (clearance <= 0) return;
+    const container = scrollRef.current;
+    if (!container) return;
+    if (isAtBottomRef.current) {
+      container.scrollTop = container.scrollHeight;
+    } else {
+      setShowScrollToEnd(
+        container.scrollHeight - container.scrollTop - container.clientHeight >= 48,
+      );
+    }
+  }, [clearance]);
   // Long user bubbles cap at half the visible transcript height.
   const [viewportHeight, setViewportHeight] = useState(0);
   useLayoutEffect(() => {

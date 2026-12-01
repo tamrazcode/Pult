@@ -235,6 +235,35 @@ describe("MessagesTimeline", () => {
     expect(document.querySelector("[data-chat-content]")).toHaveStyle({ paddingBottom: "304px" });
   });
 
+  it("stays pinned to the bottom when the composer clearance grows", () => {
+    useRunsStore.setState({
+      runsByThread: { th: [run("r1", "finished", 0)] },
+      viewsByRun: {
+        r1: {
+          items: [{ type: "assistant", text: "last answer", streaming: false }],
+          streaming: false,
+          stopReason: "end_turn",
+        },
+      },
+    });
+
+    const { rerender } = render(
+      <MessagesTimeline threadId="th" composerOverlay composerClearance={120} />,
+    );
+    const scroll = document.querySelector<HTMLElement>("[data-chat-scroll]")!;
+    Object.defineProperty(scroll, "scrollHeight", { value: 900, configurable: true });
+    Object.defineProperty(scroll, "clientHeight", { value: 400, configurable: true });
+    Object.defineProperty(scroll, "scrollTop", {
+      value: 0,
+      writable: true,
+      configurable: true,
+    });
+
+    rerender(<MessagesTimeline threadId="th" composerOverlay composerClearance={320} />);
+
+    expect(scroll.scrollTop).toBe(900);
+  });
+
   it("keeps an image attachment token as a link in the sent bubble", () => {
     useRunsStore.setState({
       runsByThread: { th: [run("r1", "finished", 0)] },
