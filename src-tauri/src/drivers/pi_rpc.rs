@@ -146,6 +146,9 @@ impl PiRpcConn {
         {
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
+        // Own process group on Unix: kill() can then signal the whole tree.
+        #[cfg(unix)]
+        cmd.process_group(0);
         if let Some(cwd) = &config.cwd {
             cmd.current_dir(cwd);
         }

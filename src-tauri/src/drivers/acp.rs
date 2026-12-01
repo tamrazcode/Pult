@@ -229,6 +229,9 @@ impl AcpConn {
         // pops a visible console window (the cascade the user saw).
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
+        // Own process group on Unix: kill() can then signal the whole tree.
+        #[cfg(unix)]
+        cmd.process_group(0);
         // Agents see the workspace as their cwd; without this they inherit
         // Pult's own directory (same contract as PiRpc's spawn).
         if let Some(cwd) = &config.cwd {
@@ -1077,6 +1080,17 @@ pub(crate) fn kill_child_sync(child: &Arc<Mutex<Child>>) {
                     return;
                 }
             }
+        }
+        // The agent leads its own Unix process group: take the tree's shims
+        // and grandchildren down before reaping the root.
+        #[cfg(unix)]
+        if let Some(pid) = child.id() {
+            let _ = std::process::Command::new("kill")
+                .args(crate::processes::unix_kill_group_args("-KILL", pid))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         }
         let _ = child.start_kill();
     }

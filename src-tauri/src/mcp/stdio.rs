@@ -71,6 +71,9 @@ impl StdioTransport {
             .env_remove("PULT_MCP_STDIO_BIN");
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
+        // Own process group on Unix: close() can then signal the whole tree.
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to start `{command}`: {e}"))?;
@@ -206,6 +209,16 @@ impl McpTransport for StdioTransport {
                             .creation_flags(CREATE_NO_WINDOW);
                         let _ = kill.status().await;
                     }
+                }
+                #[cfg(unix)]
+                if let Some(pid) = child.id() {
+                    let _ = Command::new("kill")
+                        .args(crate::processes::unix_kill_group_args("-KILL", pid))
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .await;
                 }
                 if let Some(pid) = child.id() {
                     crate::processes::unregister_process(pid);

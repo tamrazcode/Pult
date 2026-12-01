@@ -393,12 +393,16 @@ mod tests {
     use super::*;
 
     fn make_state(buffer: Vec<u8>, cap: u64) -> TerminalState {
-        let mut cmd = Command::new("cmd");
+        #[cfg(windows)]
+        let (program, args) = ("cmd", vec!["/c", "echo hi"]);
+        #[cfg(not(windows))]
+        let (program, args) = ("sh", vec!["-c", "echo hi"]);
+        let mut cmd = Command::new(program);
         hide_console(&mut cmd);
         TerminalState {
             child: {
                 let mut cmd = cmd;
-                cmd.args(["/c", "echo hi"]);
+                cmd.args(args);
                 tokio::runtime::Runtime::new()
                     .unwrap()
                     .block_on(async { cmd.spawn().unwrap() })
@@ -470,15 +474,12 @@ mod tests {
     async fn create_output_wait_kill_round_trip() {
         let registry = TerminalRegistry::default();
         let owner = registry.new_owner_token();
+        #[cfg(windows)]
+        let (program, args) = ("cmd", vec!["/c".into(), "echo hi".into()]);
+        #[cfg(not(windows))]
+        let (program, args) = ("sh", vec!["-c".into(), "echo hi".into()]);
         let created = registry
-            .create(
-                &owner,
-                "cmd",
-                &["/c".into(), "echo hi".into()],
-                None,
-                &[],
-                None,
-            )
+            .create(&owner, program, &args, None, &[], None)
             .expect("terminal created");
         let terminal_id = created["terminalId"]
             .as_str()
@@ -517,16 +518,13 @@ mod tests {
         let registry = TerminalRegistry::default();
         let token_a = registry.new_owner_token();
         let token_b = registry.new_owner_token();
+        #[cfg(windows)]
+        let (program, args) = ("cmd", vec!["/c".into(), "ping -n 10 127.0.0.1 >nul".into()]);
+        #[cfg(not(windows))]
+        let (program, args) = ("sh", vec!["-c".into(), "sleep 10".into()]);
         let make = |owner: &str| {
             registry
-                .create(
-                    owner,
-                    "cmd",
-                    &["/c".into(), "ping -n 10 127.0.0.1 >nul".into()],
-                    None,
-                    &[],
-                    None,
-                )
+                .create(owner, program, &args, None, &[], None)
                 .expect("terminal created")["terminalId"]
                 .as_str()
                 .unwrap()

@@ -157,3 +157,62 @@ fn find(nodes: &[super::ProcessNode], pid: u32) -> Option<super::ProcessNode> { 
     }
     None
 }
+
+#[test]
+fn p3_3_unix_kill_group_args_targets_negative_pgid() {
+    assert_eq!(
+        super::unix_kill_group_args("-TERM", 4321),
+        ["-TERM".to_string(), "--".to_string(), "-4321".to_string()]
+    );
+    assert_eq!(
+        super::unix_kill_group_args("-KILL", 9876),
+        ["-KILL".to_string(), "--".to_string(), "-9876".to_string()]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn p3_3_unix_kill_process_terminates_process_group_descendants() {
+    use std::os::unix::process::CommandExt;
+
+    let pid_file = std::env::temp_dir().join(format!("pult-p3-3-pgid-{}.pid", std::process::id()));
+    let _ = std::fs::remove_file(&pid_file);
+    let script = format!("sleep 30 & echo $! > "{}"; wait", pid_file.display());
+    let mut child = Command::new("sh")
+        .args(["-c", &script])
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn process group leader");
+    let pid = child.id();
+    super::register_process(pid, ProcessMeta::new("terminal").with_label("pgid-test"));
+
+    let mut grandchild_pid: Option<u32> = None;
+    for _ in 0..40 {
+        if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+            if let Ok(parsed) = raw.trim().parse::<u32>() {
+                grandchild_pid = Some(parsed);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let grandchild = grandchild_pid.expect("grandchild pid recorded");
+    std::thread::sleep(Duration::from_millis(150));
+
+    kill_process(pid).expect("kill registered process group");
+    let _ = child.wait();
+    std::thread::sleep(Duration::from_millis(200));
+    let alive = Command::new("kill")
+        .args(["-0", &grandchild.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let _ = std::fs::remove_file(&pid_file);
+    assert!(!alive, "grandchild {grandchild} must terminate with process group {pid}");
+}

@@ -193,6 +193,14 @@ Final run `bg-1796084698562-20` passed with exit code 0.
 - [x] Built null-origin sandbox runtime in `src/lib/pluginSandbox.ts` (strict CSP, nonce-bound `postMessage`, hidden `sandbox="allow-scripts"` iframe without `allow-same-origin`, timeout cleanup, allow-listed `notify`/`insertDraft` actions), `PluginSlotHost.tsx` mounted in `ChatHeader.tsx`, and `CommandPalette.tsx` / `src/lib/commands.ts` plugin command execution.
 - [x] Verified with `pnpm.cmd typecheck && pnpm.cmd lint && pnpm.cmd test` (`bg-1796090113182-38`: 86 files, 652 passed, 14 skipped) and Rust Clippy / tests / `pnpm.cmd tauri build --no-bundle` (`bg-1796090180292-39`).
 
+## P3-3. Cross-platform CI, Unix process groups & portable Node
+
+- [x] Confirmed P3-3 regression tests failing before implementation (`bg-1796090659939-40`): `p3_3_node_archive_specs_cover_windows_macos_and_linux_targets`, `p3_3_managed_binary_paths_use_bin_dir_on_unix`, `p3_3_extract_node_tar_gz_strips_top_folder_rejects_traversal_and_handles_symlinks`, `p3_3_unix_kill_group_args_targets_negative_pgid`, and `p3_3_ci_workflow_runs_rust_tests_on_linux_macos_windows_with_node`.
+- [x] Updated `.github/workflows/ci.yml` to run both `rust` (Clippy `-D warnings`) and `rust-test` (`cargo test --lib`) across `[ubuntu-latest, macos-latest, windows-latest]` (`fail-fast: false`), installing Linux WebKit/GTK system deps conditionally and provisioning Node 24 in `rust-test`.
+- [x] Added `flate2` + `tar` in `src-tauri/Cargo.toml` and enabled portable Node v24.22.3 download/verification/activation for macOS (`darwin-arm64`/`darwin-x64`) and Linux (`linux-arm64`/`linux-x64`) in `src-tauri/src/toolchain.rs`, including safe `.tar.gz` extraction (traversal rejection, Unix permissions, confined symlinks) and `bin/` binary resolution in `managed_toolchain`.
+- [x] Added Unix process-group creation (`process_group(0)`) and group termination (`kill -KILL/-TERM -- -{pid}`) across `drivers/acp.rs`, `drivers/pi_rpc.rs`, `mcp/stdio.rs`, `processes/mod.rs` (with PID fallback), and `runtime/background.rs`.
+- [x] Gated hardcoded Windows `cmd` / ConPTY CPR handshakes in `runtime/terminals.rs` and `runtime/ptys.rs` tests so the suite passes on macOS and Linux as well as Windows.
+- [x] Verified with `pnpm.cmd typecheck && pnpm.cmd lint && pnpm.cmd test` (`bg-1796091035437-42`: 86 files, 652 passed, 14 skipped) and `cargo clippy --all-targets -- -D warnings && cargo test --lib && pnpm.cmd tauri build --no-bundle` (`bg-1796091036042-43`, exit 0).
 ### Подготовка следующих пунктов
 
 - P0-4. `browser::resolve_local` выбирает корень, у SVG два места записи заголовков для GET и HEAD. Сохранить привязку относительных ресурсов и сравнивать канонические формы Windows. Для теста есть локальный помощник `StaticServer`.

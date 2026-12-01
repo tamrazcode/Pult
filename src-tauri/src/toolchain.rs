@@ -9,14 +9,48 @@ use crate::PultError;
 /// Pinned LTS used only when the machine has no working Node/npm.
 pub const PINNED_NODE_VERSION: &str = "24.22.3";
 
-#[cfg(all(windows, target_arch = "x86_64"))]
-const NODE_ARCHIVE: &str = "node-v24.22.3-win-x64.zip";
-#[cfg(all(windows, target_arch = "x86_64"))]
-const NODE_SHA256: &str = "e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f";
-#[cfg(all(windows, target_arch = "aarch64"))]
-const NODE_ARCHIVE: &str = "node-v24.22.3-win-arm64.zip";
-#[cfg(all(windows, target_arch = "aarch64"))]
-const NODE_SHA256: &str = "b3cc74a295b39d4f273271e96f58c06dd2b35757ca12abec64c7d0598b434f14";
+/// Portable Node archive and its SHA-256 for a target OS/arch pair.
+pub(crate) fn node_archive_for(os: &str, arch: &str) -> Option<(&'static str, &'static str)> {
+    match (os, arch) {
+        ("windows", "x86_64") => Some((
+            "node-v24.22.3-win-x64.zip",
+            "e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f",
+        )),
+        ("windows", "aarch64") => Some((
+            "node-v24.22.3-win-arm64.zip",
+            "b3cc74a295b39d4f273271e96f58c06dd2b35757ca12abec64c7d0598b434f14",
+        )),
+        ("macos", "aarch64") => Some((
+            "node-v24.22.3-darwin-arm64.tar.gz",
+            "ff6e17d4874b76d272212b908cc020d6e815fba5a6c7eaaa06add725840307fd",
+        )),
+        ("macos", "x86_64") => Some((
+            "node-v24.22.3-darwin-x64.tar.gz",
+            "977614af0504c81045e7fd85596dbca0e5f951b96681516dadafedcca8c447f7",
+        )),
+        ("linux", "aarch64") => Some((
+            "node-v24.22.3-linux-arm64.tar.gz",
+            "261af2af250dfd7e9f25cf151d1b2713a0adf8f10a9ad116c4947f68627affe8",
+        )),
+        ("linux", "x86_64") => Some((
+            "node-v24.22.3-linux-x64.tar.gz",
+            "061ec3e3062115705b56b51fa9cc330ab50d34b6969387d4e4b1a50c6809acc2",
+        )),
+        _ => None,
+    }
+}
+
+/// `node`/`npm` inside a Node root: Windows keeps them at the root, Unix in `bin/`.
+pub(crate) fn managed_binary_paths_for(node_root: &Path, is_windows: bool) -> (PathBuf, PathBuf) {
+    if is_windows {
+        (node_root.join("node.exe"), node_root.join("npm.cmd"))
+    } else {
+        (
+            node_root.join("bin").join("node"),
+            node_root.join("bin").join("npm"),
+        )
+    }
+}
 
 /// Per-user data root; the runtime and npm prefix live here, never in
 /// Program Files, so installs need no elevation.
@@ -136,8 +170,7 @@ async fn system_toolchain() -> Option<Toolchain> {
 
 async fn managed_toolchain() -> Option<Toolchain> {
     let dir = node_dir()?;
-    let node = dir.join(if cfg!(windows) { "node.exe" } else { "node" });
-    let npm = dir.join(if cfg!(windows) { "npm.cmd" } else { "npm" });
+    let (node, npm) = managed_binary_paths_for(&dir, cfg!(windows));
     verify_pair(&node, &npm).await
 }
 
@@ -157,6 +190,17 @@ async fn verify_pair(node: &Path, npm: &Path) -> Option<Toolchain> {
 
 async fn runs(program: &Path, args: &[&str]) -> bool {
     let mut command = tokio::process::Command::new(program);
+    // A portable `npm` on Unix is a shebang script; `env node` must find the
+    // Node installed beside it rather than only whatever the host PATH has.
+    if let Some(dir) = program.parent() {
+        let mut paths = vec![dir.to_path_buf()];
+        if let Some(base) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&base));
+        }
+        if let Ok(path) = std::env::join_paths(paths) {
+            command.env("PATH", path);
+        }
+    }
     command
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -195,16 +239,23 @@ fn find_on_path(binary: &str) -> Option<PathBuf> {
     None
 }
 
-#[cfg(windows)]
 async fn install_node() -> Result<(), PultError> {
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncWriteExt;
 
-    let root = data_dir().ok_or_else(|| runtime_error("LOCALAPPDATA is not set"))?;
+    let (archive_name, expected_sha256) =
+        node_archive_for(std::env::consts::OS, std::env::consts::ARCH).ok_or_else(|| {
+            runtime_error(format!(
+                "portable Node is not available for {}-{}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ))
+        })?;
+    let root = data_dir().ok_or_else(|| runtime_error("user data directory is unavailable"))?;
     let node_root = root.join("runtime").join("node");
     std::fs::create_dir_all(&node_root)
         .map_err(|e| runtime_error(format!("create runtime dir: {e}")))?;
-    let temp_zip = node_root.join(format!("node-{}.zip", std::process::id()));
+    let temp_zip = node_root.join(format!("node-{}-{archive_name}", std::process::id()));
     let staging = node_root.join(format!("staging-{}", std::process::id()));
     let _cleanup = InstallTemp {
         zip: temp_zip.clone(),
@@ -213,7 +264,7 @@ async fn install_node() -> Result<(), PultError> {
     let _ = std::fs::remove_file(&temp_zip);
     let _ = std::fs::remove_dir_all(&staging);
 
-    let url = format!("https://nodejs.org/dist/v{PINNED_NODE_VERSION}/{NODE_ARCHIVE}");
+    let url = format!("https://nodejs.org/dist/v{PINNED_NODE_VERSION}/{archive_name}");
     let client = crate::ipc::http_client(std::time::Duration::from_secs(900))?;
     let mut response = client
         .get(&url)
@@ -246,22 +297,27 @@ async fn install_node() -> Result<(), PultError> {
     drop(file);
 
     let digest = format!("{:x}", hasher.finalize());
-    if digest != NODE_SHA256 {
+    if digest != expected_sha256 {
         let _ = std::fs::remove_file(&temp_zip);
         return Err(runtime_error(format!(
-            "Node archive checksum mismatch: expected {NODE_SHA256}, got {digest}"
+            "Node archive checksum mismatch: expected {expected_sha256}, got {digest}"
         )));
     }
 
-    let zip_path = temp_zip.clone();
+    let archive_path = temp_zip.clone();
     let staging_dir = staging.clone();
-    tokio::task::spawn_blocking(move || extract_node_zip(&zip_path, &staging_dir))
-        .await
-        .map_err(|e| runtime_error(format!("Node extraction task failed: {e}")))??;
+    tokio::task::spawn_blocking(move || {
+        if archive_name.ends_with(".zip") {
+            extract_node_zip(&archive_path, &staging_dir)
+        } else {
+            extract_node_tar_gz(&archive_path, &staging_dir)
+        }
+    })
+    .await
+    .map_err(|e| runtime_error(format!("Node extraction task failed: {e}")))??;
     let _ = std::fs::remove_file(&temp_zip);
 
-    let node = staging.join("node.exe");
-    let npm = staging.join("npm.cmd");
+    let (node, npm) = managed_binary_paths_for(&staging, cfg!(windows));
     if !runs(&node, &["--version"]).await || !runs(&npm, &["--version"]).await {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(runtime_error(
@@ -275,9 +331,8 @@ async fn install_node() -> Result<(), PultError> {
 /// Swaps the freshly extracted runtime into `current`. Windows antivirus often
 /// holds a new `node.exe` for a moment, so the rename is retried instead of
 /// leaving the machine without any Node after a successful download.
-#[cfg(windows)]
 async fn activate_node(staging: &Path) -> Result<(), PultError> {
-    let target = node_dir().ok_or_else(|| runtime_error("LOCALAPPDATA is not set"))?;
+    let target = node_dir().ok_or_else(|| runtime_error("user data directory is unavailable"))?;
     let backup = target.with_extension("old");
     let _ = std::fs::remove_dir_all(&backup);
     let had_target = target.is_dir();
@@ -316,13 +371,11 @@ async fn activate_node(staging: &Path) -> Result<(), PultError> {
 
 /// Removes a partial download or staging tree on every early return. A
 /// successful activation renames staging away, so Drop becomes a no-op.
-#[cfg(windows)]
 struct InstallTemp {
     zip: PathBuf,
     staging: PathBuf,
 }
 
-#[cfg(windows)]
 impl Drop for InstallTemp {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.zip);
@@ -330,14 +383,6 @@ impl Drop for InstallTemp {
     }
 }
 
-#[cfg(not(windows))]
-async fn install_node() -> Result<(), PultError> {
-    Err(runtime_error(
-        "automatic Node install is Windows-only; install Node.js or make node/npm visible on PATH",
-    ))
-}
-
-#[cfg(windows)]
 fn extract_node_zip(zip_path: &Path, dest: &Path) -> Result<(), PultError> {
     let file = std::fs::File::open(zip_path)
         .map_err(|e| runtime_error(format!("open Node archive: {e}")))?;
@@ -372,6 +417,116 @@ fn extract_node_zip(zip_path: &Path, dest: &Path) -> Result<(), PultError> {
             .map_err(|e| runtime_error(format!("create {}: {e}", out.display())))?;
         std::io::copy(&mut entry, &mut sink)
             .map_err(|e| runtime_error(format!("extract {}: {e}", out.display())))?;
+    }
+    Ok(())
+}
+
+fn extract_node_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), PultError> {
+    use std::path::Component;
+
+    let file = std::fs::File::open(archive_path)
+        .map_err(|e| runtime_error(format!("open Node archive: {e}")))?;
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    std::fs::create_dir_all(dest)
+        .map_err(|e| runtime_error(format!("create Node staging dir: {e}")))?;
+    let entries = archive
+        .entries()
+        .map_err(|e| runtime_error(format!("read Node archive: {e}")))?;
+    for entry in entries {
+        let mut entry =
+            entry.map_err(|e| runtime_error(format!("read Node archive entry: {e}")))?;
+        let path = entry
+            .path()
+            .map_err(|e| runtime_error(format!("read Node archive path: {e}")))?
+            .into_owned();
+        if path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
+            return Err(runtime_error(format!(
+                "unsafe Node archive path: {}",
+                path.display()
+            )));
+        }
+        // The archive carries one `node-v*-<os>-<arch>` top-level folder; drop it.
+        let relative: PathBuf = path.components().skip(1).collect();
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
+        let out = dest.join(&relative);
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_dir() {
+            std::fs::create_dir_all(&out)
+                .map_err(|e| runtime_error(format!("create {}: {e}", out.display())))?;
+            continue;
+        }
+        if entry_type.is_symlink() {
+            let target = entry
+                .link_name()
+                .map_err(|e| runtime_error(format!("read Node archive link: {e}")))?
+                .ok_or_else(|| {
+                    runtime_error(format!(
+                        "Node archive link without target: {}",
+                        out.display()
+                    ))
+                })?
+                .into_owned();
+            check_symlink_target(&relative, &target)?;
+            #[cfg(unix)]
+            {
+                if let Some(parent) = out.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| runtime_error(format!("create {}: {e}", parent.display())))?;
+                }
+                let _ = std::fs::remove_file(&out);
+                std::os::unix::fs::symlink(&target, &out)
+                    .map_err(|e| runtime_error(format!("create symlink {}: {e}", out.display())))?;
+            }
+            continue;
+        }
+        if !entry_type.is_file() {
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| runtime_error(format!("create {}: {e}", parent.display())))?;
+        }
+        let mut sink = std::fs::File::create(&out)
+            .map_err(|e| runtime_error(format!("create {}: {e}", out.display())))?;
+        std::io::copy(&mut entry, &mut sink)
+            .map_err(|e| runtime_error(format!("extract {}: {e}", out.display())))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(mode) = entry.header().mode() {
+                let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode & 0o777));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Lexically confirms that a symlink stored at `relative` points inside `dest`;
+/// everything was just extracted there, so no filesystem walk is needed.
+fn check_symlink_target(relative: &Path, target: &Path) -> Result<(), PultError> {
+    use std::path::Component;
+
+    let unsafe_target =
+        || runtime_error(format!("unsafe Node archive symlink: {}", target.display()));
+    let mut depth: i64 = 0;
+    let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+    for component in parent.components().chain(target.components()) {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => depth -= 1,
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) => return Err(unsafe_target()),
+        }
+        if depth < 0 {
+            return Err(unsafe_target());
+        }
     }
     Ok(())
 }
@@ -548,4 +703,156 @@ mod tests {
             assert_eq!(npm_bin_dir(), npm_prefix_dir().map(|dir| dir.join("bin")));
         }
     }
+
+    #[test]
+    fn p3_3_node_archive_specs_cover_windows_macos_and_linux_targets() {
+        for (os, arch, suffix) in [
+            ("windows", "x86_64", "win-x64.zip"),
+            ("windows", "aarch64", "win-arm64.zip"),
+            ("macos", "aarch64", "darwin-arm64.tar.gz"),
+            ("macos", "x86_64", "darwin-x64.tar.gz"),
+            ("linux", "aarch64", "linux-arm64.tar.gz"),
+            ("linux", "x86_64", "linux-x64.tar.gz"),
+        ] {
+            let (archive, sha256) =
+                node_archive_for(os, arch).unwrap_or_else(|| panic!("missing spec for {os}/{arch}"));
+            assert!(
+                archive.starts_with(&format!("node-v{PINNED_NODE_VERSION}-")) && archive.ends_with(suffix),
+                "unexpected archive {archive} for {os}/{arch}"
+            );
+            assert_eq!(sha256.len(), 64, "expected 64-char sha256 for {os}/{arch}");
+            assert!(
+                sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+                "non-hex sha256 for {os}/{arch}"
+            );
+        }
+        assert!(node_archive_for("freebsd", "x86_64").is_none());
+    }
+
+    #[test]
+    fn p3_3_managed_binary_paths_use_bin_dir_on_unix() {
+        let base = Path::new("/tmp/pult-node-current");
+        let (unix_node, unix_npm) = managed_binary_paths_for(base, false);
+        assert_eq!(unix_node, base.join("bin").join("node"));
+        assert_eq!(unix_npm, base.join("bin").join("npm"));
+
+        let (win_node, win_npm) = managed_binary_paths_for(base, true);
+        assert_eq!(win_node, base.join("node.exe"));
+        assert_eq!(win_npm, base.join("npm.cmd"));
+
+        if let Some(bin_dir) = node_bin_dir() {
+            let root = node_dir().expect("node_dir");
+            let (node, npm) = managed_binary_paths_for(&root, cfg!(windows));
+            assert_eq!(node.parent(), Some(bin_dir.as_path()));
+            assert_eq!(npm.parent(), Some(bin_dir.as_path()));
+        }
+    }
+
+    #[test]
+    fn p3_3_extract_node_tar_gz_strips_top_folder_rejects_traversal_and_handles_symlinks() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let root = std::env::temp_dir().join(format!("pult-node-targz-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let good_tar = root.join("good.tar.gz");
+        {
+            let file = std::fs::File::create(&good_tar).unwrap();
+            let encoder = GzEncoder::new(file, Compression::default());
+            let mut builder = tar::Builder::new(encoder);
+
+            let mut node_hdr = tar::Header::new_gnu();
+            node_hdr.set_size(4);
+            node_hdr.set_mode(0o755);
+            node_hdr.set_cksum();
+            builder
+                .append_data(
+                    &mut node_hdr,
+                    "node-v24.22.3-linux-x64/bin/node",
+                    &b"node"[..],
+                )
+                .unwrap();
+
+            let mut cli_hdr = tar::Header::new_gnu();
+            cli_hdr.set_size(3);
+            cli_hdr.set_mode(0o755);
+            cli_hdr.set_cksum();
+            builder
+                .append_data(
+                    &mut cli_hdr,
+                    "node-v24.22.3-linux-x64/lib/node_modules/npm/bin/npm-cli.js",
+                    &b"npm"[..],
+                )
+                .unwrap();
+
+            let mut sym_hdr = tar::Header::new_gnu();
+            sym_hdr.set_entry_type(tar::EntryType::Symlink);
+            sym_hdr.set_size(0);
+            sym_hdr.set_mode(0o777);
+            sym_hdr.set_cksum();
+            builder
+                .append_link(
+                    &mut sym_hdr,
+                    "node-v24.22.3-linux-x64/bin/npm",
+                    "../lib/node_modules/npm/bin/npm-cli.js",
+                )
+                .unwrap();
+
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let dest = root.join("out");
+        extract_node_tar_gz(&good_tar, &dest).unwrap();
+        assert_eq!(std::fs::read(dest.join("bin").join("node")).unwrap(), b"node");
+        assert_eq!(
+            std::fs::read(
+                dest.join("lib")
+                    .join("node_modules")
+                    .join("npm")
+                    .join("bin")
+                    .join("npm-cli.js")
+            )
+            .unwrap(),
+            b"npm"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dest.join("bin").join("node"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_ne!(mode & 0o111, 0, "bin/node must stay executable");
+            let meta = std::fs::symlink_metadata(dest.join("bin").join("npm")).unwrap();
+            assert!(meta.file_type().is_symlink(), "bin/npm must be a symlink");
+        }
+
+        let bad_tar = root.join("bad-sym.tar.gz");
+        {
+            let file = std::fs::File::create(&bad_tar).unwrap();
+            let encoder = GzEncoder::new(file, Compression::default());
+            let mut builder = tar::Builder::new(encoder);
+            let mut sym_hdr = tar::Header::new_gnu();
+            sym_hdr.set_entry_type(tar::EntryType::Symlink);
+            sym_hdr.set_size(0);
+            sym_hdr.set_mode(0o777);
+            sym_hdr.set_cksum();
+            builder
+                .append_link(
+                    &mut sym_hdr,
+                    "node-v24.22.3-linux-x64/bin/evil",
+                    "../../../outside",
+                )
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let bad_dest = root.join("bad-out");
+        assert!(
+            extract_node_tar_gz(&bad_tar, &bad_dest).is_err(),
+            "escaping symlink must be rejected"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
+

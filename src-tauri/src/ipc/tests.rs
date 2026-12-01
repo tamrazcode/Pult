@@ -640,3 +640,28 @@ fn p3_2_plugin_sandbox_api_exists() {
     let _ = crate::plugins::validate_sandbox_output;
     let _ = crate::plugins::plugins_read_entry;
 }
+
+#[test]
+fn p3_3_ci_workflow_runs_rust_tests_on_linux_macos_windows_with_node() {
+    let ci_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/ci.yml");
+    let raw = std::fs::read_to_string(&ci_path).expect("read ci.yml");
+    for needle in [
+        "ubuntu-latest",
+        "macos-latest",
+        "windows-latest",
+        "actions/setup-node",
+        "cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
+        "cargo test --manifest-path src-tauri/Cargo.toml --lib",
+        "libwebkit2gtk-4.1-dev",
+    ] {
+        assert!(raw.contains(needle), "ci.yml missing `{needle}`");
+    }
+    let rust_test_block = raw
+        .split("rust-test:")
+        .nth(1)
+        .expect("ci.yml must define rust-test job");
+    assert!(
+        !rust_test_block.contains("runs-on: windows-latest"),
+        "rust-test must use a cross-platform OS matrix, not a fixed windows-latest runner"
+    );
+}

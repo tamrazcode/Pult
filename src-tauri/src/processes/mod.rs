@@ -143,6 +143,12 @@ fn build_node(
     }]
 }
 
+/// `kill` argv that targets the whole process group led by `pid`.
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn unix_kill_group_args(signal: &str, pid: u32) -> [String; 3] {
+    [signal.to_string(), "--".to_string(), format!("-{pid}")]
+}
+
 /// Kills one registered child tree. `core`/`webview`/unknown PIDs are refused.
 pub fn kill_process(pid: u32) -> Result<(), PultError> {
     if pid == std::process::id() {
@@ -194,14 +200,26 @@ pub fn kill_process(pid: u32) -> Result<(), PultError> {
     }
     #[cfg(not(windows))]
     {
-        let status = std::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status()
-            .map_err(|e| PultError::internal(format!("kill {pid}: {e}")))?;
-        if !status.success() {
-            return Err(PultError::internal(format!(
-                "kill {pid} exited with {status}"
-            )));
+        let term = std::process::Command::new("kill")
+            .args(unix_kill_group_args("-TERM", pid))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if !matches!(term, Ok(status) if status.success()) {
+            // Not a group leader (or `kill` rejected `--`): signal the pid.
+            let fallback = std::process::Command::new("kill")
+                .args(["-TERM", "--", &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map_err(|e| PultError::internal(format!("kill {pid}: {e}")))?;
+            if !fallback.success() {
+                return Err(PultError::internal(format!(
+                    "kill {pid} exited with {fallback}"
+                )));
+            }
         }
     }
     unregister_process(pid);

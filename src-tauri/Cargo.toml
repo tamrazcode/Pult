@@ -57,6 +57,8 @@ sysinfo = "0.33"
 tauri-plugin-dialog = "2"
 sha2 = "0.10"
 zip = { version = "9", default-features = false, features = ["deflate"] }
+flate2 = "1"
+tar = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

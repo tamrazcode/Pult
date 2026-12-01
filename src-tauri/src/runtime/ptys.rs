@@ -854,18 +854,23 @@ mod tests {
         let sink = RecordingSink::new();
         let registry = PtyRegistry::new(Arc::clone(&sink) as Arc<dyn crate::runtime::EventSink>);
         let cwd = std::env::temp_dir();
+        #[cfg(windows)]
+        let first_command = vec![
+            "cmd".to_string(),
+            "/c".to_string(),
+            // Give ConPTY's renderer time to receive the CPR answer
+            // before the child prints and exits; an instant echo can
+            // be dropped while the renderer is still blocked.
+            "ping -n 2 127.0.0.1 >nul & echo pty-round-trip-marker".to_string(),
+        ];
+        #[cfg(not(windows))]
+        let first_command = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "sleep 1; echo pty-round-trip-marker".to_string(),
+        ];
         let info = registry
-            .create(&params(
-                &cwd,
-                vec![
-                    "cmd".to_string(),
-                    "/c".to_string(),
-                    // Give ConPTY's renderer time to receive the CPR answer
-                    // before the child prints and exits; an instant echo can
-                    // be dropped while the renderer is still blocked.
-                    "ping -n 2 127.0.0.1 >nul & echo pty-round-trip-marker".to_string(),
-                ],
-            ))
+            .create(&params(&cwd, first_command))
             .unwrap();
         // ConPTY blocks its renderer until the terminal side answers the
         // cursor-position report it emits on session start. The REAL
@@ -873,14 +878,18 @@ mod tests {
         // truthful coordinates; the test plays the same role over the
         // public API.
         let mut saw_marker = false;
+        #[cfg(windows)]
         let mut answered_cpr = false;
         for _ in 0..200 {
-            let out = sink.combined_output(&info.terminal_id);
-            if !answered_cpr && out.contains("\x1b[6n") {
-                registry
-                    .write(&info.terminal_id, b"\x1b[1;1R")
-                    .expect("CPR answer");
-                answered_cpr = true;
+            #[cfg(windows)]
+            {
+                let out = sink.combined_output(&info.terminal_id);
+                if !answered_cpr && out.contains("\x1b[6n") {
+                    registry
+                        .write(&info.terminal_id, b"\x1b[1;1R")
+                        .expect("CPR answer");
+                    answered_cpr = true;
+                }
             }
             if registry.info(&info.terminal_id).unwrap().exit.is_some() {
                 // The process can exit before the output pump drains its last
@@ -923,31 +932,55 @@ mod tests {
             .expect_err("closed input");
         assert!(err.to_string().contains("input closed"));
 
-        // A live interactive shell accepts input and echoes it back (it also
+        // A live interactive shell accepts input and echoes it back (Windows
         // starts with a CPR handshake — answer before typing).
+        #[cfg(windows)]
+        let live_command = vec!["cmd".to_string()];
+        #[cfg(not(windows))]
+        let live_command = vec!["/bin/sh".to_string()];
         let live = registry
-            .create(&params(&cwd, vec!["cmd".to_string()]))
+            .create(&params(&cwd, live_command))
             .unwrap();
         let mut live_ok = false;
-        let mut live_cpr = false;
-        for _ in 0..200 {
-            let out = sink.combined_output(&live.terminal_id);
-            if !live_cpr && out.contains("\x1b[6n") {
-                registry.write(&live.terminal_id, b"\x1b[1;1R").unwrap();
-                live_cpr = true;
-                tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
-                registry
-                    .write(&live.terminal_id, b"echo live-input-ok\r\n")
-                    .unwrap();
+        #[cfg(windows)]
+        {
+            let mut live_cpr = false;
+            for _ in 0..200 {
+                let out = sink.combined_output(&live.terminal_id);
+                if !live_cpr && out.contains("\x1b[6n") {
+                    registry.write(&live.terminal_id, b"\x1b[1;1R").unwrap();
+                    live_cpr = true;
+                    tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+                    registry
+                        .write(&live.terminal_id, b"echo live-input-ok\r\n")
+                        .unwrap();
+                }
+                if sink
+                    .combined_output(&live.terminal_id)
+                    .contains("live-input-ok")
+                {
+                    live_ok = true;
+                    break;
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
             }
-            if sink
-                .combined_output(&live.terminal_id)
-                .contains("live-input-ok")
-            {
-                live_ok = true;
-                break;
+        }
+        #[cfg(not(windows))]
+        {
+            tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
+            registry
+                .write(&live.terminal_id, b"echo live-input-ok\n")
+                .unwrap();
+            for _ in 0..200 {
+                if sink
+                    .combined_output(&live.terminal_id)
+                    .contains("live-input-ok")
+                {
+                    live_ok = true;
+                    break;
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
         }
         registry.kill(&live.terminal_id).unwrap();
         assert!(live_ok, "interactive input echoed back through the PTY");
@@ -973,8 +1006,12 @@ mod tests {
         assert!(err.to_string().contains("unknown terminal"));
         let err = registry.resize("pty-nope", 10, 10).expect_err("unknown");
         assert!(err.to_string().contains("unknown terminal"));
+        #[cfg(windows)]
+        let command = vec!["cmd".to_string()];
+        #[cfg(not(windows))]
+        let command = vec!["/bin/sh".to_string()];
         let live = registry
-            .create(&params(&std::env::temp_dir(), vec!["cmd".to_string()]))
+            .create(&params(&std::env::temp_dir(), command))
             .unwrap();
         registry
             .ensure_owner(&live.terminal_id, &live.thread_id)

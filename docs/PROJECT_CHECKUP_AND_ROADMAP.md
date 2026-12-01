@@ -197,5 +197,5 @@
   - Перевести импорт `TerminalPanel` в `BottomTerminalDrawer.tsx` на `React.lazy` (вынесет `@xterm/xterm` из стартового бандла); сжать `src/assets/new-thread-bg.jpg` (`1.72 МБ` → ~150 КБ WebP/AVIF); оставить для KaTeX только `.woff2`.
 - [x] **P3-2. Песочница исполнения плагинов (`src-tauri/src/plugins/mod.rs`)**
   - Сейчас модуль читает только манифест `pult-plugin.json`; реализовать безопасный UI/командный runtime для слотов (`slots`) и команд (`commands`).
-- [ ] **P3-3. Полноценный кросс-платформенный CI (macOS + Linux)**
+- [x] **P3-3. Полноценный кросс-платформенный CI (macOS + Linux)**
   - Добавить прогон `cargo test` на `ubuntu-latest` и `macos-latest` в `.github/workflows/ci.yml` и закрыть платформенные пробелы (Unix process groups при убийстве деревьев процессов, портативный Node для macOS/Linux в `toolchain.rs`).
