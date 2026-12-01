@@ -30,10 +30,15 @@
   --diff-del-fg: #d33139;
   --code-bg: #f5f5f5;
   --composer-blur: 16px;
-  --composer-tint: rgba(255, 255, 255, 0.72);
+  --composer-tint: rgba(255, 255, 255, 0.58);
   --shadow-composer: 0 14px 32px -18px rgb(0 0 0 / 25%);
   --shadow-composer-lift:
     0 1px 0 rgb(255 255 255 / 100%) inset, 0 16px 32px -16px rgb(0 0 0 / 28%),
     0 4px 10px -6px rgb(0 0 0 / 16%);
   --shadow-composer-volume: inset 0 2px 6px rgb(0 0 0 / 7%), inset 0 -1px 0 rgb(255 255 255 / 90%);
+}
+
+/* Bright lime is a fill; text and icons on the light canvas need the darker tone. */
+[data-theme="light"] .text-accent {
+  color: hsl(90 72% 26%);
 }

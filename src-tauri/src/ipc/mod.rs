@@ -314,7 +314,6 @@ pub async fn diagnostics_kill_process(pid: u32) -> Result<(), PultError> {
 const PUBLIC_SETTING_KEYS: &[&str] = &[
     "onboarding_completed",
     "theme",
-    "accent_hue",
     "permission_mode",
     "keybindings",
     "favorite_models",

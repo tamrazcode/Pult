@@ -109,6 +109,50 @@ export function cellBrightness(
   return Math.min(1, base + effectValue(x, y, nowMs, pointer, pulses, trail));
 }
 
+/**
+ * 0..1 brightness for the composer activity field. Each agent tool kind gets
+ * its own motion: execute sweeps fast bands, search a scanning spotlight,
+ * edit flickers, read/fetch drift, thought breathes. Idle stays calm.
+ */
+export function activityValue(
+  x: number,
+  y: number,
+  width: number,
+  nowMs: number,
+  kind: string,
+  active: boolean,
+): number {
+  const t = nowMs / 1000;
+  const nx = x / Math.max(1, width);
+  const calm = 0.12 + 0.06 * Math.sin(x * 0.05 + y * 0.1 - t * 0.5);
+  if (!active) return Math.max(0, calm * 0.6);
+  switch (kind) {
+    case "execute": {
+      const band = 0.5 + 0.5 * Math.sin(nx * 44 - t * 7);
+      return 0.16 + band * 0.72;
+    }
+    case "search": {
+      const scan = 0.5 + 0.45 * Math.sin(t * 1.6);
+      const delta = nx - scan;
+      return 0.1 + Math.exp(-(delta * delta) / 0.0016) * 0.82;
+    }
+    case "edit": {
+      const flicker = Math.sin(nx * 60 + t * 6) + Math.sin(nx * 23 - t * 3.7);
+      return flicker > 0.6 ? 0.72 : 0.1;
+    }
+    case "fetch": {
+      const band = 0.5 + 0.5 * Math.sin(nx * 26 + y * 0.12 - t * 4);
+      return 0.12 + band * 0.55;
+    }
+    case "read":
+      return 0.12 + 0.32 * (0.5 + 0.5 * Math.sin(nx * 16 - t * 1.4 + y * 0.05));
+    case "thought":
+      return 0.1 + 0.24 * (0.5 + 0.5 * Math.sin(nx * 8 - t * 1.1 + y * 0.06));
+    default:
+      return 0.12 + 0.2 * (0.5 + 0.5 * Math.sin(nx * 12 - t * 0.9));
+  }
+}
+
 /** Character for a cell: sparse noise, denser where the field is bright. */
 export function cellGlyph(x: number, y: number, brightness: number): string {
   const noise = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;

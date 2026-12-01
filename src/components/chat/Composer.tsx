@@ -1077,7 +1077,7 @@ export function Composer({ threadId }: { threadId?: string }) {
   };
 
   return (
-    <div ref={rootRef} className="shrink-0 px-6 pb-5">
+    <div ref={rootRef} className="pointer-events-auto shrink-0 px-6 pb-5">
       {pendingApproval && (
         <div className="mx-auto mb-2 flex max-w-3xl items-center gap-2 rounded-(--radius-md) border border-warning bg-warning/10 px-3 py-1.5">
           <span className="min-w-0 flex-1 text-xs text-warning">

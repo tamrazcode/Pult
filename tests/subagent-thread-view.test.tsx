@@ -122,6 +122,7 @@ describe("Subagent thread view", () => {
     render(<ChatColumn threadId="th-regular" />);
 
     expect(screen.getByRole("textbox")).toBeVisible();
+    expect(document.querySelector("[data-composer-ambient]")).not.toBeNull();
     expect(screen.getByRole("button", { name: "Send message" })).toBeInTheDocument();
   });
 

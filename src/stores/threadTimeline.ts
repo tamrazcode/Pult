@@ -90,7 +90,9 @@ export function latestThreadPlan(
   if (!runs || runs.length === 0) return undefined;
   let latest: Run | undefined;
   for (const run of runs) {
-    if ((views[run.id]?.plan?.length ?? 0) === 0) continue;
+    // A missing plan means this run never published one; an explicit empty
+    // plan clears an older card and must win.
+    if (views[run.id]?.plan === undefined) continue;
     if (!latest || run.idx > latest.idx) latest = run;
   }
   return latest ? views[latest.id]?.plan : undefined;

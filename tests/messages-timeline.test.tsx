@@ -202,6 +202,20 @@ describe("MessagesTimeline", () => {
     expect(screen.getByText("Move header")).toBeInTheDocument();
     expect(screen.getByText("Verify build")).toBeInTheDocument();
     expect(screen.getByText("2/3")).toBeInTheDocument();
+
+    act(() => {
+      useRunsStore.getState().receiveRunEvent("r2", {
+        id: "r2-plan-clear",
+        runId: "r2",
+        seq: 1,
+        ts: 0,
+        kind: "plan",
+        payload: { entries: [] },
+      });
+    });
+
+    expect(screen.queryByText("Move header")).toBeNull();
+    expect(screen.queryByText("Verify build")).toBeNull();
   });
 
   it("keeps an image attachment token as a link in the sent bubble", () => {

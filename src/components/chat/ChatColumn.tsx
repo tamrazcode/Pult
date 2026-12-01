@@ -1,4 +1,5 @@
 import { ChatHeader } from "./ChatHeader";
+import { ComposerActivity } from "./ComposerActivity";
 import { FleetStrip } from "./FleetStrip";
 import { MessagesTimeline } from "./MessagesTimeline";
 import { Composer } from "./Composer";
@@ -57,43 +58,37 @@ export function ChatColumn({ title, threadId }: { title?: string; threadId?: str
     <FileDropZone className="relative flex min-h-0 min-w-[400px] flex-1 flex-col bg-canvas">
       <ChatHeader title={title} threadId={threadId} />
       <div className="relative flex min-h-0 flex-1 flex-col">
+        {/* Living ASCII field behind the transcript and frosted composer; it
+            follows the current smart-row action. Painted first so text stays on top. */}
+        {!isSubagent && <ComposerActivity kind={ambientKind} active={parentWorking} />}
         <div className="relative flex min-h-0 flex-1 flex-col">
           <FleetStrip threadId={threadId} />
-          <MessagesTimeline threadId={threadId} />
+          <MessagesTimeline threadId={threadId} composerOverlay={!isSubagent} />
           {projectWidgetOpen && !rightPanelOpen && <ProjectInfoWidget threadId={threadId} />}
         </div>
-        {/* Ambient glow: dim at rest, alive while the parent run works.
-            data-ambient-kind follows the current smart-row action. */}
-        {!isSubagent && (
-          <div
-            aria-hidden
-            data-composer-ambient
-            data-ambient-state={parentWorking ? "working" : "idle"}
-            data-ambient-kind={ambientKind}
-            className="composer-ambient pointer-events-none absolute inset-x-0 bottom-0 h-48"
-          />
-        )}
-        <div className="shrink-0">
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20">
           {elicitationHere && activeElicitation && (
-            <ElicitationModal
-              inline
-              key={activeElicitation.requestId}
-              request={activeElicitation}
-              onSubmit={(action, content) => {
-                const { runId, requestId } = activeElicitation;
-                // Keep the form and its values until the answer is accepted;
-                // a failed send must not throw the user's input away.
-                void runsRespondElicitation(runId, requestId, action, content)
-                  .then(() => useRunsStore.getState().clearElicitation(requestId))
-                  .catch((err) => {
-                    console.error("runs_respond_elicitation failed", err);
-                    useUiStore.getState().setGlobalError({
-                      kind: "protocol",
-                      message: err instanceof Error ? err.message : String(err),
+            <div className="pointer-events-auto">
+              <ElicitationModal
+                inline
+                key={activeElicitation.requestId}
+                request={activeElicitation}
+                onSubmit={(action, content) => {
+                  const { runId, requestId } = activeElicitation;
+                  // Keep the form and its values until the answer is accepted;
+                  // a failed send must not throw the user's input away.
+                  void runsRespondElicitation(runId, requestId, action, content)
+                    .then(() => useRunsStore.getState().clearElicitation(requestId))
+                    .catch((err) => {
+                      console.error("runs_respond_elicitation failed", err);
+                      useUiStore.getState().setGlobalError({
+                        kind: "protocol",
+                        message: err instanceof Error ? err.message : String(err),
+                      });
                     });
-                  });
-              }}
-            />
+                }}
+              />
+            </div>
           )}
           {!isSubagent && <Composer threadId={threadId} />}
         </div>

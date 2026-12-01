@@ -81,7 +81,14 @@ export function computeUserClampHeight(viewportHeight: number): number {
   return Math.min(264, Math.max(176, halfViewport));
 }
 
-export function MessagesTimeline({ threadId }: { threadId?: string }) {
+export function MessagesTimeline({
+  threadId,
+  composerOverlay = false,
+}: {
+  threadId?: string;
+  /** The frosted composer floats over the transcript; clear its height. */
+  composerOverlay?: boolean;
+}) {
   const t = useT();
   const { runs, views, entries, activeRun, view, plan } = useThreadTimeline(threadId);
   const runId = activeRun?.id;
@@ -316,7 +323,11 @@ export function MessagesTimeline({ threadId }: { threadId?: string }) {
     return (
       <div className="relative flex min-h-0 flex-1">
         <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-          <div className="mx-auto flex w-full max-w-3xl flex-col gap-3 px-6 pt-6 pb-7">
+          <div
+            className={`mx-auto flex w-full max-w-3xl flex-col gap-3 px-6 pt-6 ${
+              composerOverlay ? "pb-40" : "pb-7"
+            }`}
+          >
             {pendingUser && (
               <UserRow
                 text={pendingUser.text}
@@ -401,7 +412,9 @@ export function MessagesTimeline({ threadId }: { threadId?: string }) {
       >
         <div
           ref={contentRef}
-          className="mx-auto flex w-full max-w-3xl flex-col gap-3 px-6 pt-6 pb-7"
+          className={`mx-auto flex w-full max-w-3xl flex-col gap-3 px-6 pt-6 ${
+            composerOverlay ? "pb-40" : "pb-7"
+          }`}
         >
           {hiddenCount > 0 && (
             <button
@@ -489,7 +502,9 @@ export function MessagesTimeline({ threadId }: { threadId?: string }) {
             const container = scrollRef.current;
             if (container) container.scrollTop = container.scrollHeight;
           }}
-          className="absolute bottom-4 left-1/2 z-30 flex h-8 -translate-x-1/2 items-center gap-1.5 rounded-full border border-border-strong bg-surface-raised/95 px-3 text-xs text-text-secondary shadow-(--shadow-composer) transition hover:bg-surface-raised hover:text-text-primary"
+          className={`absolute ${
+            composerOverlay ? "bottom-36" : "bottom-4"
+          } left-1/2 z-30 flex h-8 -translate-x-1/2 items-center gap-1.5 rounded-full border border-border-strong bg-surface-raised/95 px-3 text-xs text-text-secondary shadow-(--shadow-composer) transition hover:bg-surface-raised hover:text-text-primary`}
         >
           <ChevronDown size={13} /> {t("chat.scrollToEnd")}
         </button>
