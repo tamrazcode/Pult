@@ -5,7 +5,7 @@ import { LivingAscii } from "./LivingAscii";
 import { useProjectsStore } from "../../stores/projects";
 import { useT } from "../../lib/i18n";
 import { useUiStore } from "../../stores/ui";
-import newThreadBackground from "../../assets/new-thread-bg.jpg";
+import newThreadBackground from "../../assets/new-thread-bg.webp";
 
 /** First-run screen: live ASCII field, prompt, and the composer. */
 export function NewChatEmptyState() {

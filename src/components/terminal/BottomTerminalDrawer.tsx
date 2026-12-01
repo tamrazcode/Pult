@@ -1,8 +1,11 @@
-import { useRef, useState } from "react";
+import { lazy, Suspense, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { useT } from "../../lib/i18n";
 import { useUiStore } from "../../stores/ui";
-import { TerminalPanel } from "../terminal/TerminalPanel";
+
+const TerminalPanel = lazy(() =>
+  import("../terminal/TerminalPanel").then((module) => ({ default: module.TerminalPanel })),
+);
 
 const MIN_HEIGHT = 150;
 const MAX_HEIGHT = 420;
@@ -62,7 +65,9 @@ export function BottomTerminalDrawer({ threadId }: { threadId: string | null }) 
         </button>
       </div>
       <div className="flex min-h-0 flex-1 flex-col">
-        <TerminalPanel threadId={threadId} />
+        <Suspense fallback={null}>
+          <TerminalPanel threadId={threadId} />
+        </Suspense>
       </div>
     </div>
   );

@@ -193,7 +193,7 @@
 
 ### Фаза P3 — Сборка, плагины и кросс-платформенность
 
-- [ ] **P3-1. Оптимизация размера бандла (`pnpm build`)**
+- [x] **P3-1. Оптимизация размера бандла (`pnpm build`)**
   - Перевести импорт `TerminalPanel` в `BottomTerminalDrawer.tsx` на `React.lazy` (вынесет `@xterm/xterm` из стартового бандла); сжать `src/assets/new-thread-bg.jpg` (`1.72 МБ` → ~150 КБ WebP/AVIF); оставить для KaTeX только `.woff2`.
 - [ ] **P3-2. Песочница исполнения плагинов (`src-tauri/src/plugins/mod.rs`)**
   - Сейчас модуль читает только манифест `pult-plugin.json`; реализовать безопасный UI/командный runtime для слотов (`slots`) и команд (`commands`).

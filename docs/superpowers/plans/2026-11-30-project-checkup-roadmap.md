@@ -177,6 +177,15 @@ Final run `bg-1796084698562-20` passed with exit code 0.
 - [x] Split `src/components/chat/Composer.tsx` (1,564 → 1,394 lines) into `ComposerQueue.tsx` (167 lines), `ComposerMentionMenu.tsx` (56 lines), and `ComposerSlashMenu.tsx` (46 lines), preserving keyboard event precedence and exports.
 - [x] Verified with `pnpm.cmd typecheck && pnpm.cmd lint && pnpm.cmd test` (`bg-1796087061658-28`: 84 files, 646 passed, 14 skipped) and `cargo clippy --all-targets -- -D warnings && cargo test --lib && pnpm.cmd tauri build --no-bundle` (`bg-1796088090906-29`, exit 0).
 
+## P3-1. Bundle size & build optimizations
+
+- [x] Regression test `tests/p3-1-bundle.test.ts` confirmed failure before fix (`bg-1796088624134-30`: entry chunk pulled `@xterm/xterm`).
+- [x] Switched `TerminalPanel` import in `BottomTerminalDrawer.tsx` to `React.lazy` + `<Suspense fallback={null}>`, extracting `TerminalPanel` + `@xterm/xterm` into a separate 331 KB lazy chunk.
+- [x] Switched `runEvents.ts` to statically import `loadThread` from `./threadLoad`, eliminating Vite's `INEFFECTIVE_DYNAMIC_IMPORT` warnings.
+- [x] Compressed `src/assets/new-thread-bg.jpg` (1.72 MB) → `src/assets/new-thread-bg.webp` (1440×810, 152.4 KB) and updated `NewChatEmptyState.tsx`.
+- [x] Added `katexWoff2Only()` in `vite.config.ts`, removing 40 redundant `.woff`/`.ttf` KaTeX font files from `dist/assets/` while keeping all `.woff2` fonts.
+- [x] Verified with `pnpm.cmd typecheck && pnpm.cmd lint && pnpm.cmd test` (`bg-1796088752174-31`: 85 files, 647 passed, 14 skipped) and `pnpm.cmd tauri build --no-bundle`.
+
 ### Подготовка следующих пунктов
 
 - P0-4. `browser::resolve_local` выбирает корень, у SVG два места записи заголовков для GET и HEAD. Сохранить привязку относительных ресурсов и сравнивать канонические формы Windows. Для теста есть локальный помощник `StaticServer`.

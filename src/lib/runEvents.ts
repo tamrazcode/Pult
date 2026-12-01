@@ -26,6 +26,7 @@ import { useSubagentsStore } from "../stores/subagents";
 import type { AppEvent } from "./types";
 import { translate } from "./i18n";
 import { notifyRunFinished } from "./notifications";
+import { loadThread } from "./threadLoad";
 
 let unlisten: (() => void)[] | null = null;
 
@@ -52,7 +53,6 @@ export async function resyncLiveState(): Promise<void> {
     .catch(() => undefined);
   const active = useThreadsStore.getState().activeThreadId;
   if (!active) return;
-  const { loadThread } = await import("./threadLoad");
   await loadThread(active).catch(() => undefined);
 }
 

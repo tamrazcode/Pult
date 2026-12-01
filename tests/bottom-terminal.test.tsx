@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 vi.mock("../src/components/terminal/TerminalPanel", () => ({
   TerminalPanel: ({ threadId }: { threadId: string | null }) => (
@@ -61,12 +61,12 @@ describe("bottom terminal", () => {
     expect(container).toBeEmptyDOMElement();
   });
 
-  it("renders the terminal body and closes from the header", () => {
+  it("renders the terminal body and closes from the header", async () => {
     useUiStore.setState({ bottomTerminalOpen: true });
     render(<BottomTerminalDrawer threadId="t1" />);
 
     expect(screen.getByText("Bottom terminal")).toBeTruthy();
-    expect(screen.getByTestId("terminal-panel")).toHaveTextContent("t1");
+    expect(await screen.findByTestId("terminal-panel")).toHaveTextContent("t1");
 
     fireEvent.click(screen.getByRole("button", { name: "Hide bottom terminal" }));
     expect(useUiStore.getState().bottomTerminalOpen).toBe(false);
@@ -101,7 +101,7 @@ describe("bottom terminal", () => {
     expect(useUiStore.getState().rightPanelTab).toBe("diff");
   });
 
-  it("never mounts two TerminalPanel instances across BottomTerminalDrawer and hidden RightPanel", () => {
+  it("never mounts two TerminalPanel instances across BottomTerminalDrawer and hidden RightPanel", async () => {
     useUiStore.setState({
       rightPanelOpen: false,
       rightPanelTab: "terminal",
@@ -125,6 +125,8 @@ describe("bottom terminal", () => {
         <RightPanel width={420} />
       </>,
     );
-    expect(screen.queryAllByTestId("terminal-panel")).toHaveLength(1);
+    await waitFor(() => {
+      expect(screen.queryAllByTestId("terminal-panel")).toHaveLength(1);
+    });
   });
 });
