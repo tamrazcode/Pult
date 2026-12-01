@@ -182,7 +182,7 @@
     5. В `CommandPalette` (`commands.ts:212`) фильтровать все корневые треды по запросу *до* `.slice(0, 20)`, а не обрезать список первыми 12 тредами.
     6. Убрать автозапуск `providersWarmup` при простом чтении старых чатов разных провайдеров.
 
-- [ ] **P2-4. Декомпозиция перегруженных модулей («божественных файлов»)**
+- [x] **P2-4. Декомпозиция перегруженных модулей («божественных файлов»)**
   - Распилить по зонам ответственности:
     - `src-tauri/src/runtime/mod.rs` (~5 030 строк) → `turn_loop.rs`, `sandbox_fs.rs`, `warmup.rs`, `approvals.rs`, `elicitations.rs`.
     - `src-tauri/src/ipc/mod.rs` (~3 200 строк) → `ipc/threads.rs`, `ipc/providers.rs`, `ipc/git.rs`, `ipc/mcp.rs`, `ipc/attachments.rs`.

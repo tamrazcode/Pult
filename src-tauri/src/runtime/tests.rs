@@ -5338,3 +5338,14 @@ fn emit_run_events_includes_thread_id_on_payload() {
         "run:events payload must include threadId"
     );
 }
+
+#[test]
+fn p2_4_runtime_submodules_exist_and_keep_contracts() {
+    assert!(super::sandbox_fs::MAX_SANDBOX_FILE_BYTES >= 10 * 1024 * 1024);
+    let _ = std::any::type_name::<super::warmup::PreflightReport>();
+    let _ = super::approvals::tool_kind_from_call;
+    let _ = super::elicitations::surface_elicitation;
+    let _ = super::turn_loop::prompt_content;
+    let (runtime, _sink) = mock_runtime();
+    let _ = runtime.pending_elicitation_requests();
+}

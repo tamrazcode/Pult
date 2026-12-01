@@ -1,20 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import { useRouter } from "@tanstack/react-router";
-import {
-  ArrowUp,
-  Check,
-  CornerUpRight,
-  FileText,
-  GripVertical,
-  ListPlus,
-  Paperclip,
-  Pencil,
-  X,
-} from "lucide-react";
+import { ArrowUp, Check, FileText, ListPlus, Paperclip, Pencil, X } from "lucide-react";
 import { Button } from "../ui/button";
 import { ModePill, ProviderModelPicker, configValueValid } from "./ComposerControls";
 import { ContextRing } from "./ContextRing";
+import { ComposerMentionMenu, extractMentionQuery } from "./ComposerMentionMenu";
+import { ComposerQueue } from "./ComposerQueue";
+import { ComposerSlashMenu, formatSlashInsertion } from "./ComposerSlashMenu";
 import {
   attachmentsPickFiles,
   attachmentsReadDropped,
@@ -54,12 +47,6 @@ import type {
 } from "../../lib/types";
 
 const MAX_HEIGHT = 10 * 28; // 10 rows at the 28px effective line step
-const QUEUE_ROW_HEIGHT = 32;
-
-/** What a picked slash command inserts: the leading "/" is part of the command. */
-export function formatSlashInsertion(command: CommandInfo): string {
-  return `/${command.name} `;
-}
 
 /**
  * Which mode travels with a send: a thread's own pick. The `/chat` slot is
@@ -92,19 +79,7 @@ export function shouldCancelOnEscape(ctx: { runActive: boolean; overlayOpen: boo
   return ctx.runActive && !ctx.overlayOpen;
 }
 
-/**
- * The `@token` being typed at the caret, for file mentions. A token must start
- * after whitespace/bracket, so `foo@bar.com` never opens the menu.
- */
-export function extractMentionQuery(
-  text: string,
-  caret: number,
-): { start: number; query: string } | null {
-  const before = text.slice(0, caret);
-  const match = /(^|[\s([{])@([^\s@]*)$/.exec(before);
-  if (!match) return null;
-  return { start: caret - match[2].length - 1, query: match[2] };
-}
+export { extractMentionQuery, formatSlashInsertion };
 
 const MAX_ATTACHMENTS = 20;
 const EMPTY_IMAGES: ImageChip[] = [];
@@ -254,12 +229,6 @@ export function Composer({ threadId }: { threadId?: string }) {
   }, [chips, fileChips]);
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const queueDraftRef = useRef("");
-  const [dragState, setDragState] = useState<{
-    id: string;
-    startY: number;
-    offset: number;
-    index: number;
-  } | null>(null);
   const [slashIndex, setSlashIndex] = useState(0);
   const [mention, setMention] = useState<{ start: number; query: string } | null>(null);
   const [mentionFiles, setMentionFiles] = useState<string[]>([]);
@@ -1164,136 +1133,29 @@ export function Composer({ threadId }: { threadId?: string }) {
         </div>
       )}
       {queue && queue.length > 0 && threadId && (
-        <div className="relative z-0 mx-auto -mb-3 w-full max-w-3xl px-3">
-          <div
-            className="flex flex-col overflow-hidden rounded-t-[18px] border border-b-0 border-border-strong pt-1 pb-4 backdrop-blur-(--composer-blur) backdrop-saturate-[1.08]"
-            style={{
-              backgroundColor: `color-mix(in srgb, var(--composer-tint) ${glassOpacity}%, transparent)`,
-              boxShadow: "var(--shadow-composer)",
-            }}
-          >
-            {queue.map((item, index) => {
-              const dragging = dragState?.id === item.id;
-              // No live run means the head failed to start (auto-dispatch
-              // error): the same row is retryable regardless of steering.
-              const retryHead = index === 0 && !runActive;
-              return (
-                <div
-                  key={item.id}
-                  onPointerDown={(event) => {
-                    if (editingQueueId !== null) return;
-                    const target = event.target as HTMLElement;
-                    if (
-                      !target.closest("[data-drag-handle]") &&
-                      target.closest("button, input, select, textarea, a")
-                    )
-                      return;
-                    event.preventDefault();
-                    event.currentTarget.setPointerCapture?.(event.pointerId);
-                    setDragState({ id: item.id, startY: event.clientY, offset: 0, index });
-                  }}
-                  onPointerMove={(event) => {
-                    if (!dragging) return;
-                    setDragState((current) =>
-                      current && current.id === item.id
-                        ? { ...current, offset: event.clientY - current.startY }
-                        : current,
-                    );
-                  }}
-                  onPointerUp={() => {
-                    if (!dragging || !dragState) return;
-                    const to = Math.max(
-                      0,
-                      Math.min(
-                        queue.length - 1,
-                        index + Math.round(dragState.offset / QUEUE_ROW_HEIGHT),
-                      ),
-                    );
-                    moveQueueItem(index, to);
-                    setDragState(null);
-                  }}
-                  onPointerCancel={() => setDragState(null)}
-                  className={`relative flex touch-none items-center gap-2 px-2 py-1.5 select-none transition-transform duration-150 ease-out ${
-                    dragging
-                      ? "z-10 rounded-(--radius-sm) bg-surface-raised/90 shadow-(--shadow-composer)"
-                      : ""
-                  } ${editingQueueId === item.id ? "bg-warning/5" : ""}`}
-                  style={dragging ? { transform: `translateY(${dragState.offset}px)` } : undefined}
-                >
-                  <button
-                    type="button"
-                    data-drag-handle
-                    aria-label={t("composer.queue.reorderAria")}
-                    title={t("composer.queue.dragTitle")}
-                    className="flex h-5 w-4 cursor-grab touch-none items-center justify-center text-text-tertiary active:cursor-grabbing"
-                  >
-                    <GripVertical size={13} />
-                  </button>
-                  <p className="min-w-0 flex-1 truncate text-sm text-text-secondary">{item.text}</p>
-                  <button
-                    type="button"
-                    aria-label={
-                      retryHead
-                        ? t("common.retry")
-                        : index === 0
-                          ? t("composer.queue.steerAria")
-                          : t("composer.queue.moveToFront")
-                    }
-                    title={
-                      index > 0
-                        ? t("composer.queue.moveToFront")
-                        : retryHead
-                          ? t("common.retry")
-                          : canLiveSteer
-                            ? t("composer.queue.steerTitle")
-                            : t("composer.queue.steerQueuedTitle")
-                    }
-                    disabled={index === 0 && runActive && !canLiveSteer}
-                    onClick={() => {
-                      if (index === 0) {
-                        runsQueueSteer(threadId, item.id).catch((err) =>
-                          setError(localizeIpcError(err)),
-                        );
-                      } else {
-                        // Reordering never cancels the live turn: the row
-                        // simply runs next.
-                        moveQueueItem(index, 0);
-                      }
-                    }}
-                    className="flex h-6 items-center gap-1 rounded-(--radius-sm) border border-border-subtle px-1.5 text-xs text-text-tertiary transition hover:bg-hover hover:text-text-secondary disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-text-tertiary"
-                  >
-                    <CornerUpRight size={11} />{" "}
-                    {retryHead
-                      ? t("common.retry")
-                      : index === 0
-                        ? t("composer.queue.steerButton")
-                        : t("composer.queue.moveToFront")}
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={t("composer.queue.editAria")}
-                    onClick={() => startQueueEdit(item)}
-                    className="flex h-6 items-center gap-1 rounded-(--radius-sm) border border-border-subtle px-1.5 text-xs text-text-tertiary transition hover:bg-hover hover:text-text-secondary"
-                  >
-                    <Pencil size={11} /> {t("composer.queue.edit")}
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={t("composer.queue.removeAria")}
-                    onClick={() =>
-                      runsQueueRemove(threadId, item.id).catch((err) =>
-                        console.error("runs_queue_remove failed", err),
-                      )
-                    }
-                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-(--radius-sm) text-text-tertiary transition hover:bg-hover hover:text-text-secondary"
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        </div>
+        <ComposerQueue
+          threadId={threadId}
+          queue={queue}
+          editingQueueId={editingQueueId}
+          runActive={runActive}
+          canLiveSteer={canLiveSteer}
+          glassOpacity={glassOpacity}
+          onMove={moveQueueItem}
+          onSteerOrMove={(item, index) => {
+            if (index === 0) {
+              runsQueueSteer(threadId, item.id).catch((err) => setError(localizeIpcError(err)));
+            } else {
+              // Reordering never cancels the live turn: the row simply runs next.
+              moveQueueItem(index, 0);
+            }
+          }}
+          onEdit={startQueueEdit}
+          onRemove={(item) =>
+            runsQueueRemove(threadId, item.id).catch((err) =>
+              console.error("runs_queue_remove failed", err),
+            )
+          }
+        />
       )}
       <div className="relative z-10 mx-auto w-full max-w-3xl">
         <div
@@ -1304,52 +1166,20 @@ export function Composer({ threadId }: { threadId?: string }) {
           }}
         >
           {mentionOpen && (
-            <div
-              className="absolute bottom-full left-0 mb-2 max-h-56 w-full overflow-y-auto rounded-(--radius-md) border border-border-strong bg-surface-raised py-1 shadow-(--shadow-composer)"
-              role="listbox"
-              aria-label={t("composer.workspaceFiles")}
-            >
-              <p className="px-3 py-1 text-xs tracking-wider text-text-tertiary uppercase">
-                {t("composer.mention.files")}
-              </p>
-              {mentionFiles.map((path, i) => (
-                <button
-                  key={path}
-                  role="option"
-                  aria-selected={i === mentionIndex}
-                  onClick={() => pickMention(path)}
-                  onMouseEnter={() => setMentionIndex(i)}
-                  className={`flex w-full items-center px-3 py-1 text-left font-mono text-xs ${
-                    i === mentionIndex ? "bg-hover text-text-primary" : "text-text-secondary"
-                  }`}
-                >
-                  <span className="truncate">{path}</span>
-                </button>
-              ))}
-            </div>
+            <ComposerMentionMenu
+              files={mentionFiles}
+              activeIndex={mentionIndex}
+              onSelectIndex={setMentionIndex}
+              onPick={pickMention}
+            />
           )}
           {slashOpen && threadId && !mentionOpen && (
-            <div
-              className="absolute bottom-full left-0 mb-2 w-full overflow-hidden rounded-(--radius-md) border border-border-strong bg-surface-raised shadow-(--shadow-composer)"
-              role="listbox"
-              aria-label={t("composer.agentCommands")}
-            >
-              {slashMatches.map((command, i) => (
-                <button
-                  key={command.name}
-                  role="option"
-                  aria-selected={i === slashIndex}
-                  onClick={() => pickSlash(command)}
-                  onMouseEnter={() => setSlashIndex(i)}
-                  className={`flex w-full items-baseline gap-2 px-3 py-1.5 text-left ${
-                    i === slashIndex ? "bg-hover" : ""
-                  }`}
-                >
-                  <span className="font-mono text-sm text-accent">/{command.name}</span>
-                  <span className="truncate text-xs text-text-tertiary">{command.description}</span>
-                </button>
-              ))}
-            </div>
+            <ComposerSlashMenu
+              commands={slashMatches}
+              activeIndex={slashIndex}
+              onSelectIndex={setSlashIndex}
+              onPick={pickSlash}
+            />
           )}
           {error && (
             <div

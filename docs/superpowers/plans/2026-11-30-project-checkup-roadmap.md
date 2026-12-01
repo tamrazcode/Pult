@@ -168,6 +168,15 @@ Final run `bg-1796084698562-20` passed with exit code 0.
 - [x] Added `restoreSelectedInstanceId` so browsing old threads restores the remembered provider without triggering `providersWarmup`.
 - [x] Verified with `pnpm.cmd typecheck && pnpm.cmd lint && pnpm.cmd test` (`bg-1796086154581-25`: 83 files, 640 passed, 14 skipped) and `cargo clippy --all-targets -- -D warnings && cargo test --lib && pnpm.cmd tauri build --no-bundle` (`bg-1796086122884-24`, exit 0).
 
+## P2-4. God-file decomposition
+
+- [x] Contract tests confirmed failing before split (`bg-1796086656961-26`, `bg-1796086657046-27`): `tests/p2-4-decomposition.test.tsx`, `p2_4_ipc_submodules_and_reexports_exist`, and `p2_4_runtime_submodules_exist_and_keep_contracts`.
+- [x] Split `src-tauri/src/runtime/mod.rs` (5,448 → 1,516 lines) into `sandbox_fs.rs` (247 lines), `warmup.rs` (929 lines), `approvals.rs` (477 lines), `elicitations.rs` (212 lines), and `turn_loop.rs` (2,196 lines), preserving all public/test contracts and re-exports.
+- [x] Split `src-tauri/src/ipc/mod.rs` (3,566 → 1,190 lines) into `ipc/threads.rs` (746 lines), `ipc/providers.rs` (589 lines), `ipc/git.rs` (436 lines), `ipc/mcp.rs` (219 lines), and `ipc/attachments.rs` (462 lines), preserving every IPC command name and Tauri registration in `lib.rs`.
+- [x] Split `src/components/chat/MessagesTimeline.tsx` (2,143 → 1,134 lines) into `PlanCard.tsx` (88 lines), `ApprovalCard.tsx` (88 lines), `ActionGroupRow.tsx` (567 lines), and `TurnFooter.tsx` (291 lines), preserving re-exports and search-ignore attributes.
+- [x] Split `src/components/chat/Composer.tsx` (1,564 → 1,394 lines) into `ComposerQueue.tsx` (167 lines), `ComposerMentionMenu.tsx` (56 lines), and `ComposerSlashMenu.tsx` (46 lines), preserving keyboard event precedence and exports.
+- [x] Verified with `pnpm.cmd typecheck && pnpm.cmd lint && pnpm.cmd test` (`bg-1796087061658-28`: 84 files, 646 passed, 14 skipped) and `cargo clippy --all-targets -- -D warnings && cargo test --lib && pnpm.cmd tauri build --no-bundle` (`bg-1796088090906-29`, exit 0).
+
 ### Подготовка следующих пунктов
 
 - P0-4. `browser::resolve_local` выбирает корень, у SVG два места записи заголовков для GET и HEAD. Сохранить привязку относительных ресурсов и сравнивать канонические формы Windows. Для теста есть локальный помощник `StaticServer`.

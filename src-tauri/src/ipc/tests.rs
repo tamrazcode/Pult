@@ -557,11 +557,7 @@ fn picked_attachments_read_text_and_images_and_reject_binaries() {
     assert!(text.error.is_none());
 
     let png_path = dir.join("shot.png");
-    std::fs::write(
-        &png_path,
-        [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13],
-    )
-    .unwrap();
+    std::fs::write(&png_path, [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]).unwrap();
     let image = super::read_picked_attachment(&png_path);
     assert!(
         image
@@ -616,9 +612,24 @@ fn provider_installers_map_to_their_binaries() {
         super::provider_binary("@anthropic-ai/claude-code"),
         Some("claude")
     );
-    assert_eq!(
-        super::provider_binary("@google/gemini-cli"),
-        Some("gemini")
-    );
+    assert_eq!(super::provider_binary("@google/gemini-cli"), Some("gemini"));
     assert_eq!(super::provider_binary("some-other-package"), None);
+}
+
+#[test]
+fn p2_4_ipc_submodules_and_reexports_exist() {
+    let _ = crate::ipc::threads::threads_list;
+    let _ = crate::ipc::threads_list;
+    let _ = crate::ipc::providers::providers_instances_list;
+    let _ = crate::ipc::providers_instances_list;
+    let _ = crate::ipc::git::git_status;
+    let _ = crate::ipc::git_status;
+    let _ = crate::ipc::mcp::mcp_list_servers;
+    let _ = crate::ipc::mcp_list_servers;
+    let _ = crate::ipc::attachments::attachments_save_image;
+    let _ = crate::ipc::attachments_save_image;
+    assert_eq!(
+        crate::ipc::providers::provider_binary("opencode-ai"),
+        Some("opencode")
+    );
 }
