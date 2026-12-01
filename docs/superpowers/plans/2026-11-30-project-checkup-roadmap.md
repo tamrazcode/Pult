@@ -147,6 +147,16 @@ P1-6 закрыта коммитом `6b7805b`.
 
 Финальный прогон `bg-1796083508216-18`: Clippy с `-D warnings`, все Rust-тесты `--lib` и `pnpm.cmd tauri build --no-bundle` прошли. Пункт отмечен в roadmap.
 
+## P2-2. Non-blocking sandbox, pi_rpc caps, async kill & per-server McpGateway lock
+
+- [x] Regression tests confirmed failing before fix (`bg-1796084027257-19` & `task-111`): `sandbox_read_rejects_oversized_file`, `sandbox_write_rejects_oversized_content_and_preserves_existing_file`, `sandbox_write_caps_oversized_diff`, `set_instances_drops_warm_conn_and_rejects_inflight_warmup_with_old_config`, `pi_tool_payloads_above_256kb_are_truncated_with_acp_marker`, `initialize_of_one_server_does_not_block_another_server`.
+- [x] Moved `read_file_sandboxed` and `authorize_write` + `write_file_sandboxed` + `TextDiff` to `tokio::task::spawn_blocking` with `MAX_SANDBOX_FILE_BYTES` (10 MiB), `MAX_SANDBOX_DIFF_INPUT_BYTES` (1 MiB) and `MAX_SANDBOX_DIFF_BYTES` (256 KiB), preserving existing files on rejection.
+- [x] Added `kill_async` (`AcpConn`, `PiRpcConn`, `AgentConn`), `kill_run_async`, and `shutdown_agents_async` on blocking threads; capped `pi_rpc.rs` tool payloads to 256 KiB (`cap_tool_payload_with_limit`) and `stderr` lines to 4 KiB prior to buffering (`read_capped_line`).
+- [x] Replaced global `initialize_lock` in `McpGateway` with per-`server_id` locks preserving generation/close checks; added `warm_generations` and `inner.warm` invalidation in `set_instances` (rejecting stale in-flight warmups).
+- [x] Reviewed diffs, passed full checks (`bg-1796084698562-20`: `cargo clippy --all-targets -- -D warnings`, `cargo test --lib`, `pnpm.cmd tauri build --no-bundle`), and marked P2-2 in roadmap.
+
+Final run `bg-1796084698562-20` passed with exit code 0.
+
 ### Подготовка следующих пунктов
 
 - P0-4. `browser::resolve_local` выбирает корень, у SVG два места записи заголовков для GET и HEAD. Сохранить привязку относительных ресурсов и сравнивать канонические формы Windows. Для теста есть локальный помощник `StaticServer`.

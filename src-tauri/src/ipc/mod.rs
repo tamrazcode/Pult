@@ -617,7 +617,7 @@ async fn threads_delete_inner(
         }
         // Still wedged: take the process down so the worktree can be removed.
         if runtime.active_run_for(thread_id).is_some() {
-            runtime.kill_run(&run_id);
+            runtime.kill_run_async(&run_id).await;
             for _ in 0..20 {
                 if runtime.active_run_for(thread_id).is_none() {
                     break;

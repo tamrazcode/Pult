@@ -5158,3 +5158,142 @@ fn sandbox_rejects_traversal_and_accepts_paths_inside_root() {
     assert!(crate::runtime::safe_path(&root, "sub/../../escape.txt").is_err());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn sandbox_read_rejects_oversized_file() {
+    let root = std::env::temp_dir().join(format!(
+        "pult-sandbox-read-cap-{}-{}",
+        std::process::id(),
+        crate::events::now_millis()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let big_path = root.join("huge.txt");
+    let data = vec![b'a'; 10 * 1024 * 1024 + 1];
+    std::fs::write(&big_path, &data).unwrap();
+    let params = crate::protocol::types::ReadTextFileParams {
+        session_id: "s1".into(),
+        path: "huge.txt".into(),
+        line: None,
+        limit: None,
+        meta: None,
+    };
+    let reply = crate::runtime::read_file_sandboxed(&root, &params);
+    assert!(reply.is_err(), "oversized file read must be rejected");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sandbox_write_rejects_oversized_content_and_preserves_existing_file() {
+    let root = std::env::temp_dir().join(format!(
+        "pult-sandbox-write-cap-{}-{}",
+        std::process::id(),
+        crate::events::now_millis()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let target = root.join("keep.txt");
+    std::fs::write(&target, "original-content").unwrap();
+    let params = crate::protocol::types::WriteTextFileParams {
+        session_id: "s1".into(),
+        path: "keep.txt".into(),
+        content: "x".repeat(10 * 1024 * 1024 + 1),
+        meta: None,
+    };
+    let (reply, change) = write_file_sandboxed(&root, &params);
+    assert!(reply.is_err(), "oversized write must be rejected");
+    assert!(change.is_none());
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "original-content",
+        "rejected write must leave existing file intact"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sandbox_write_caps_oversized_diff() {
+    let root = std::env::temp_dir().join(format!(
+        "pult-sandbox-diff-cap-{}-{}",
+        std::process::id(),
+        crate::events::now_millis()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let target = root.join("big.txt");
+    let old: String = (0..18_000).map(|i| format!("old-line-{i:06}
+")).collect();
+    let new: String = (0..18_000).map(|i| format!("new-line-{i:06}
+")).collect();
+    std::fs::write(&target, &old).unwrap();
+    let params = crate::protocol::types::WriteTextFileParams {
+        session_id: "s1".into(),
+        path: "big.txt".into(),
+        content: new,
+        meta: None,
+    };
+    let (reply, change) = write_file_sandboxed(&root, &params);
+    assert!(reply.is_ok(), "write within file cap must succeed");
+    let (_, diff, _, _) = change.expect("change metadata");
+    assert!(
+        diff.len() <= 256 * 1024 + 512,
+        "diff length {} must be capped around 256 KiB",
+        diff.len()
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn set_instances_drops_warm_conn_and_rejects_inflight_warmup_with_old_config() {
+    let _env = env_lock();
+    let sandbox = std::env::temp_dir().join(format!(
+        "pult-warm-inval-{}-{}",
+        std::process::id(),
+        crate::events::now_millis()
+    ));
+    let _ = std::fs::remove_dir_all(&sandbox);
+    std::fs::create_dir_all(&sandbox).unwrap();
+    let _home = HomeEnvGuard::redirect(&sandbox);
+
+    std::env::set_var("PULT_MOCK_AGENT", fixture_path());
+    std::env::set_var("PULT_WORKSPACE", &sandbox);
+
+    let (runtime, _sink) = mock_runtime();
+    let ws = sandbox.to_string_lossy().into_owned();
+
+    runtime.warmup("mock", Some(&ws)).await.expect("initial warmup");
+    assert!(
+        runtime.inner.lock().unwrap().warm.contains_key("mock"),
+        "warmup must populate warm map"
+    );
+
+    let mut updated = crate::config::mock_spec();
+    updated.display_name = "Mock v2".to_string();
+    runtime.set_instances(vec![updated]).expect("set_instances v2");
+    assert!(
+        !runtime.inner.lock().unwrap().warm.contains_key("mock"),
+        "set_instances must clear stale warm connection"
+    );
+
+    let slow_spec = mock_spec_with_env(&[("MOCK_INIT_DELAY_MS", "600")]);
+    runtime.set_instances(vec![slow_spec]).expect("set_instances slow");
+
+    let rt_clone = Arc::clone(&runtime);
+    let ws_clone = ws.clone();
+    let warm_task = tokio::spawn(async move { rt_clone.warmup("mock", Some(&ws_clone)).await });
+
+    wait_for(Duration::from_secs(5), || {
+        runtime.inner.lock().unwrap().warming.contains("mock")
+    })
+    .await;
+
+    let mut fast_spec = crate::config::mock_spec();
+    fast_spec.display_name = "Mock v3".to_string();
+    runtime.set_instances(vec![fast_spec]).expect("set_instances v3");
+
+    let _ = warm_task.await.expect("warm task join");
+    assert!(
+        !runtime.inner.lock().unwrap().warm.contains_key("mock"),
+        "stale in-flight warmup must not be written back after set_instances"
+    );
+
+    runtime.shutdown().await;
+    let _ = std::fs::remove_dir_all(&sandbox);
+}

@@ -13,7 +13,6 @@ use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::io::AsyncBufReadExt;
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::{FramedRead, FramedWrite};
@@ -77,6 +76,12 @@ fn same_dir(left: &std::path::Path, right: &std::path::Path) -> bool {
             (left.canonicalize(), right.canonicalize()),
             (Ok(left), Ok(right)) if left == right
         )
+}
+
+/// Pi tool events can carry whole file contents; the same marker contract as
+/// ACP keeps them off the IPC/SQLite path at a tighter 256 KiB cap.
+fn cap_pi_tool_payload(value: Option<Value>) -> Option<Value> {
+    super::acp::cap_tool_payload_with_limit(value, 256 * 1024)
 }
 
 pub struct PiRpcConn {
@@ -191,16 +196,27 @@ impl PiRpcConn {
         {
             let mut stderr = tokio::io::BufReader::new(child_stderr);
             tokio::spawn(async move {
-                let mut line = String::new();
+                let mut line = Vec::new();
                 loop {
-                    match stderr.read_line(&mut line).await {
+                    match super::acp::read_capped_line(
+                        &mut stderr,
+                        &mut line,
+                        super::acp::STDERR_LINE_CAP,
+                    )
+                    .await
+                    {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
-                            let trimmed = line.trim_end();
+                            let text = crate::toolchain::decode_console(&line);
+                            let trimmed = text.trim();
                             if !trimmed.is_empty() {
-                                tracing::debug!(target: "pult::agent_stderr", "{trimmed}");
+                                // Same sanitizer as ACP: stderr may echo secrets.
+                                let safe: String = crate::mcp::security::redact(trimmed)
+                                    .chars()
+                                    .take(512)
+                                    .collect();
+                                tracing::debug!(target: "pult::agent_stderr", "{safe}");
                             }
-                            line.clear();
                         }
                     }
                 }
@@ -303,7 +319,9 @@ impl PiRpcConn {
                                 kind: "other".to_string(),
                                 status: "in_progress".to_string(),
                                 locations: Vec::new(),
-                                raw_input: Some(value["args"].clone()).filter(|v| !v.is_null()),
+                                raw_input: cap_pi_tool_payload(
+                                    Some(value["args"].clone()).filter(|v| !v.is_null()),
+                                ),
                                 meta: None,
                             });
                         }
@@ -314,7 +332,7 @@ impl PiRpcConn {
                                     .unwrap_or_default()
                                     .to_string(),
                                 status: Some("in_progress".to_string()),
-                                content: Some(value["partialResult"].clone()),
+                                content: cap_pi_tool_payload(Some(value["partialResult"].clone())),
                                 raw_output: None,
                                 meta: None,
                             });
@@ -329,8 +347,8 @@ impl PiRpcConn {
                                 status: Some(
                                     if failed { "failed" } else { "completed" }.to_string(),
                                 ),
-                                content: Some(value["result"].clone()),
-                                raw_output: Some(value["result"].clone()),
+                                content: cap_pi_tool_payload(Some(value["result"].clone())),
+                                raw_output: cap_pi_tool_payload(Some(value["result"].clone())),
                                 meta: None,
                             });
                         }
@@ -628,33 +646,20 @@ impl PiRpcConn {
 
     pub fn kill(&self) {
         self.killed.store(true, Ordering::Relaxed);
-        if let Ok(mut child) = self.child.lock() {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
+        let child = Arc::clone(&self.child);
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn_blocking(move || super::acp::kill_child_sync(&child));
             }
-            if let Some(pid) = child.id() {
-                crate::processes::unregister_process(pid);
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                if let Some(pid) = child.id() {
-                    let tree_gone = std::process::Command::new("taskkill")
-                        .args(["/PID", &pid.to_string(), "/T", "/F"])
-                        .creation_flags(0x0800_0000)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .map(|status| status.success())
-                        .unwrap_or(false);
-                    if tree_gone {
-                        return;
-                    }
-                }
-            }
-            let _ = child.start_kill();
+            Err(_) => super::acp::kill_child_sync(&self.child),
         }
+    }
+
+    /// Kill and wait for the blocking tree-kill to finish.
+    pub async fn kill_async(&self) {
+        self.killed.store(true, Ordering::Relaxed);
+        let child = Arc::clone(&self.child);
+        let _ = tokio::task::spawn_blocking(move || super::acp::kill_child_sync(&child)).await;
     }
 }
 
@@ -801,5 +806,105 @@ mod tests {
         assert!(thought, "thinking deltas must map to thought rows");
         assert!(tool, "tool execution must map to a tool row");
         conn.kill();
+    }
+
+    #[tokio::test]
+    async fn pi_tool_payloads_above_256kb_are_truncated_with_acp_marker() {
+        let dir = std::env::temp_dir().join(format!(
+            "pult-pi-cap-{}-{}",
+            std::process::id(),
+            crate::events::now_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("mock-pi-large.mjs");
+        std::fs::write(
+            &script,
+            r#"
+const big = 'A'.repeat(300 * 1024);
+let buf = '';
+process.stdin.setEncoding('utf8');
+function send(v) { process.stdout.write(JSON.stringify(v) + '\n'); }
+process.stdin.on('data', (chunk) => {
+  buf += chunk;
+  let i = buf.indexOf('\n');
+  while (i >= 0) {
+    const line = buf.slice(0, i).trim();
+    buf = buf.slice(i + 1);
+    if (line) {
+      const cmd = JSON.parse(line);
+      if (cmd.type === 'get_state') {
+        send({ id: cmd.id, type: 'response', command: 'get_state', success: true, data: { sessionId: 'pi-cap' } });
+      } else if (cmd.type === 'new_session') {
+        send({ id: cmd.id, type: 'response', command: 'new_session', success: true, data: {} });
+      } else if (cmd.type === 'prompt') {
+        send({ id: cmd.id, type: 'response', command: 'prompt', success: true, data: {} });
+        send({ type: 'tool_execution_start', toolCallId: 'tc-1', toolName: 'read', args: { big } });
+        send({ type: 'tool_execution_update', toolCallId: 'tc-1', partialResult: { big } });
+        send({ type: 'tool_execution_end', toolCallId: 'tc-1', result: { big }, isError: false });
+        send({ type: 'agent_end', aborted: false });
+      }
+    }
+    i = buf.indexOf('\n');
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let mut config = mock_config();
+        config.args = vec![script.to_string_lossy().into_owned()];
+        let (conn, mut streams) = PiRpcConn::spawn(&config).expect("spawn mock pi");
+        conn.initialize().await.expect("initialize");
+        conn.new_session_with_mcp(".", Vec::new()).await.expect("session");
+        conn.prompt(
+            "pi-cap",
+            vec![ContentBlock::Text {
+                text: "go".to_string(),
+            }],
+        )
+        .await
+        .expect("prompt");
+
+        let mut saw_start = false;
+        let mut saw_update = false;
+        let mut saw_end = false;
+        while let Ok(event) = streams.events_rx.try_recv() {
+            match event {
+                EventKind::ToolCall { raw_input, .. } => {
+                    let v = raw_input.expect("raw_input");
+                    assert_eq!(v["truncated"], true, "raw_input must be truncated: {v}");
+                    assert_eq!(v["note"], "large tool payload omitted");
+                    assert!(v["bytes"].as_u64().unwrap() > 262_144);
+                    saw_start = true;
+                }
+                EventKind::ToolCallUpdate {
+                    status: Some(status),
+                    content,
+                    raw_output,
+                    ..
+                } if status == "in_progress" => {
+                    let c = content.expect("partialResult content");
+                    assert_eq!(c["truncated"], true, "update content must be truncated: {c}");
+                    assert!(raw_output.is_none());
+                    saw_update = true;
+                }
+                EventKind::ToolCallUpdate {
+                    status: Some(status),
+                    content,
+                    raw_output,
+                    ..
+                } if status == "completed" => {
+                    let c = content.expect("end content");
+                    let o = raw_output.expect("end raw_output");
+                    assert_eq!(c["truncated"], true, "end content must be truncated: {c}");
+                    assert_eq!(o["truncated"], true, "end raw_output must be truncated: {o}");
+                    saw_end = true;
+                }
+                _ => {}
+            }
+        }
+        conn.kill();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(saw_start && saw_update && saw_end, "must observe all tool events");
     }
 }

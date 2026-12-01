@@ -168,7 +168,7 @@
   - **Где:** [src-tauri/src/runtime/terminals.rs](../src-tauri/src/runtime/terminals.rs) (`L73-99`, `L235-284`), [src-tauri/src/runtime/ptys.rs](../src-tauri/src/runtime/ptys.rs) (`L190-265`), [src-tauri/src/mcp/stdio.rs](../src-tauri/src/mcp/stdio.rs) (`L58`, `L195-201`), [src-tauri/src/lib.rs](../src-tauri/src/lib.rs) (`L487-491`).
   - **Решение:** Подключать `TerminalRegistry` к Windows Job Object (и `process_group` на Unix); удалять завершившиеся сессии из `PtyRegistry.inner` и ограничить канал вывода PTY (`mpsc::channel`); добавить `CREATE_NO_WINDOW` и `toolchain::spawn_path` в `mcp/stdio.rs`; гасить `terminals`, `ptys`, `bg` и `gateway` в `RunEvent::Exit`.
 
-- [ ] **P2-2. Неблокирующий файловый sandbox, лимиты в `pi_rpc` и per-server лок в `McpGateway`**
+- [x] **P2-2. Неблокирующий файловый sandbox, лимиты в `pi_rpc` и per-server лок в `McpGateway`**
   - **Где:** [src-tauri/src/runtime/mod.rs](../src-tauri/src/runtime/mod.rs) (`L4709-4794`, `L1220-1230`), [src-tauri/src/drivers/pi_rpc.rs](../src-tauri/src/drivers/pi_rpc.rs) (`L196`, `L321-334`), [src-tauri/src/mcp/gateway.rs](../src-tauri/src/mcp/gateway.rs) (`L138`, `L289-340`).
   - **Решение:** Вынести `read_file_sandboxed` / `write_file_sandboxed` / `TextDiff` и `taskkill` в `spawn_blocking` с лимитами размера; применить `cap_tool_payload` (256 КБ) и ограничение длины строки `stderr` в `pi_rpc.rs`/`acp.rs`; заменить глобальный `initialize_lock` в `McpGateway` на лок по `server_id`; чистить `inner.warm` при изменении настроек провайдера.
 

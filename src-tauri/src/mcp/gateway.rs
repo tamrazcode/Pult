@@ -139,7 +139,10 @@ pub struct McpGateway {
     /// Upstream initialize result per server, bound to the exact client and
     /// its epoch so a replacement transport never inherits it.
     initialized: AsyncMutex<Initialized>,
-    initialize_lock: AsyncMutex<()>,
+    /// Per-server initialize serialization: a slow server must not block
+    /// initializing another one. Entries are never removed, so a second caller
+    /// cannot mint a fresh mutex while the first one is still held.
+    initialize_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     /// Set before the listener stops: an accepted or racing call must not
     /// publish a client or a token after this flips.
     closed: AtomicBool,
@@ -172,7 +175,7 @@ impl McpGateway {
             stats: AsyncMutex::new(HashMap::new()),
             generations: AsyncMutex::new(HashMap::new()),
             initialized: AsyncMutex::new(HashMap::new()),
-            initialize_lock: AsyncMutex::new(()),
+            initialize_locks: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             accept: Mutex::new(None),
         });
@@ -369,11 +372,25 @@ impl McpGateway {
         }
     }
 
+    /// One lock per server; never removed from the map (see `initialize_locks`).
+    fn initialize_lock_for(&self, server_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self
+            .initialize_locks
+            .lock()
+            .expect("gateway initialize lock map poisoned");
+        Arc::clone(
+            locks
+                .entry(server_id.to_string())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
     async fn ensure_initialized(
         &self,
         server_id: &str,
     ) -> Result<(Arc<dyn McpTransport>, Value), String> {
-        let _serial = self.initialize_lock.lock().await;
+        let lock = self.initialize_lock_for(server_id);
+        let _serial = lock.lock().await;
         if self.is_closed() {
             return Err(CLOSED_ERROR.to_string());
         }
@@ -876,5 +893,207 @@ mod tests {
         )
         .await;
         assert!(unauthorized.starts_with("HTTP/1.1 401"), "{unauthorized}");
+    }
+
+    struct SlowInitTransport {
+        delay_notify: Option<Arc<tokio::sync::Notify>>,
+        entered_notify: Option<Arc<tokio::sync::Notify>>,
+        initialized: Mutex<u32>,
+    }
+
+    impl McpTransport for SlowInitTransport {
+        fn request<'a>(&'a self, request: Value) -> TransportFuture<'a, Value> {
+            Box::pin(async move {
+                let id = request.get("id").cloned().unwrap_or(Value::Null);
+                let method = request.get("method").and_then(Value::as_str).unwrap_or_default();
+                if method == "initialize" {
+                    *self.initialized.lock().unwrap() += 1;
+                    if let Some(entered) = &self.entered_notify {
+                        entered.notify_waiters();
+                    }
+                    if let Some(gate) = &self.delay_notify {
+                        gate.notified().await;
+                    }
+                    return Ok(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "serverInfo": { "name": "slow-test" } }
+                    }));
+                }
+                Ok(json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": [] } }))
+            })
+        }
+
+        fn notify<'a>(&'a self, _notification: Value) -> TransportFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn close(&self) -> TransportFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct PerServerConnector {
+        transports: HashMap<String, Arc<dyn McpTransport>>,
+    }
+
+    impl GatewayConnector for PerServerConnector {
+        fn connect<'a>(&'a self, server_id: &'a str) -> TransportFuture<'a, Arc<dyn McpTransport>> {
+            let t = Arc::clone(self.transports.get(server_id).unwrap());
+            Box::pin(async move { Ok(t) })
+        }
+
+        fn policy(&self, _server_id: &str) -> GatewayPolicy {
+            GatewayPolicy {
+                allow_tools: Vec::new(),
+                deny_tools: Vec::new(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn initialize_of_one_server_does_not_block_another_server() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let slow = Arc::new(SlowInitTransport {
+            delay_notify: Some(Arc::clone(&gate)),
+            entered_notify: Some(Arc::clone(&entered)),
+            initialized: Mutex::new(0),
+        });
+        let fast = Arc::new(SlowInitTransport {
+            delay_notify: None,
+            entered_notify: None,
+            initialized: Mutex::new(0),
+        });
+        let mut map: HashMap<String, Arc<dyn McpTransport>> = HashMap::new();
+        map.insert("slow".into(), slow);
+        map.insert("fast".into(), fast);
+        let gateway = McpGateway::start(
+            Arc::new(PerServerConnector { transports: map }),
+            Arc::new(GatewayTokens::new()),
+        )
+        .await
+        .unwrap();
+
+        let slow_ep = gateway.endpoint("slow").unwrap();
+        let fast_ep = gateway.endpoint("fast").unwrap();
+
+        let slow_fut = tokio::spawn(async move {
+            post(
+                &slow_ep.url,
+                &slow_ep.token,
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+            )
+            .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .expect("slow server entered initialize");
+
+        let fast_resp = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            post(
+                &fast_ep.url,
+                &fast_ep.token,
+                json!({ "jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {} }),
+            ),
+        )
+        .await
+        .expect("fast server must not block on slow server initialize");
+        assert!(fast_resp.contains("slow-test"), "{fast_resp}");
+
+        gate.notify_waiters();
+        let slow_resp = slow_fut.await.unwrap();
+        assert!(slow_resp.contains("slow-test"), "{slow_resp}");
+        gateway.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_initialize_on_same_server_runs_once() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let transport = Arc::new(SlowInitTransport {
+            delay_notify: Some(Arc::clone(&gate)),
+            entered_notify: Some(Arc::clone(&entered)),
+            initialized: Mutex::new(0),
+        });
+        let mut map: HashMap<String, Arc<dyn McpTransport>> = HashMap::new();
+        map.insert("same".into(), Arc::clone(&transport) as Arc<dyn McpTransport>);
+        let gateway = McpGateway::start(
+            Arc::new(PerServerConnector { transports: map }),
+            Arc::new(GatewayTokens::new()),
+        )
+        .await
+        .unwrap();
+        let ep1 = gateway.endpoint("same").unwrap();
+        let ep2 = gateway.endpoint("same").unwrap();
+
+        let f1 = tokio::spawn(async move {
+            post(
+                &ep1.url,
+                &ep1.token,
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .expect("first initialize entered");
+        let f2 = tokio::spawn(async move {
+            post(
+                &ep2.url,
+                &ep2.token,
+                json!({ "jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {} }),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        gate.notify_waiters();
+
+        let (r1, r2) = tokio::join!(f1, f2);
+        assert!(r1.unwrap().contains("slow-test"));
+        assert!(r2.unwrap().contains("slow-test"));
+        assert_eq!(*transport.initialized.lock().unwrap(), 1);
+        gateway.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn close_server_during_initialize_prevents_publishing_stale_state() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let transport = Arc::new(SlowInitTransport {
+            delay_notify: Some(Arc::clone(&gate)),
+            entered_notify: Some(Arc::clone(&entered)),
+            initialized: Mutex::new(0),
+        });
+        let mut map: HashMap<String, Arc<dyn McpTransport>> = HashMap::new();
+        map.insert("s1".into(), Arc::clone(&transport) as Arc<dyn McpTransport>);
+        let gateway = McpGateway::start(
+            Arc::new(PerServerConnector { transports: map }),
+            Arc::new(GatewayTokens::new()),
+        )
+        .await
+        .unwrap();
+        let ep = gateway.endpoint("s1").unwrap();
+        let gw_clone = Arc::clone(&gateway);
+        let init_fut = tokio::spawn(async move { gw_clone.ensure_initialized("s1").await });
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .expect("entered initialize");
+
+        let close_fut = {
+            let gw = Arc::clone(&gateway);
+            tokio::spawn(async move { gw.close_server("s1").await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        gate.notify_waiters();
+
+        let init_res = init_fut.await.unwrap();
+        close_fut.await.unwrap();
+        assert!(init_res.is_err(), "stale initialize must not succeed after close_server");
+        assert!(gateway.initialized.lock().await.get("s1").is_none());
+        let _ = ep;
+        gateway.shutdown().await;
     }
 }

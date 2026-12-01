@@ -291,18 +291,17 @@ impl AcpConn {
 
         // stderr pump: diagnostics only, never interleaved with the stream (§5.1).
         {
-            use tokio::io::AsyncBufReadExt;
             let mut stderr = tokio::io::BufReader::new(child_stderr);
             tokio::spawn(async move {
                 let mut line = Vec::new();
                 loop {
-                    match stderr.read_until(b'\n', &mut line).await {
+                    match read_capped_line(&mut stderr, &mut line, STDERR_LINE_CAP).await {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
                             // Agents on Windows may emit OEM/ANSI bytes; decoding
                             // per line keeps diagnostics instead of killing the pump.
                             let text = crate::toolchain::decode_console(&line);
-                            let trimmed = text.trim_end();
+                            let trimmed = text.trim();
                             if !trimmed.is_empty() {
                                 // Agent stderr may echo credentials; reuse the MCP
                                 // sanitizer and cap the line before tracing.
@@ -312,7 +311,6 @@ impl AcpConn {
                                     .collect();
                                 tracing::debug!(target: "pult::agent_stderr", "{safe}");
                             }
-                            line.clear();
                         }
                     }
                 }
@@ -677,42 +675,25 @@ impl AcpConn {
         result
     }
 
-    /// Terminate the agent process. On Windows a `.cmd`/`.bat` shim runs the
-    /// real agent as a grandchild, so killing only cmd.exe orphans it (and its
-    /// pipes/worktree locks): take the whole tree down.
+    /// Terminate the agent process. `taskkill` is blocking, so it always runs
+    /// on the blocking pool when a runtime is available instead of stalling an
+    /// async worker.
     pub fn kill(&self) {
         self.killed.store(true, Ordering::Relaxed);
-        if let Ok(mut child) = self.child.lock() {
-            // Already exited: no tree left to kill (and the pid may be reused).
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
+        let child = Arc::clone(&self.child);
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn_blocking(move || kill_child_sync(&child));
             }
-            if let Some(pid) = child.id() {
-                crate::processes::unregister_process(pid);
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                if let Some(pid) = child.id() {
-                    // Wait for taskkill: dropping the Child (kill_on_drop) or
-                    // start_kill() before it walks the tree would orphan the
-                    // shim's grandchildren. The child lock keeps it alive here.
-                    let tree_gone = std::process::Command::new("taskkill")
-                        .args(["/PID", &pid.to_string(), "/T", "/F"])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status()
-                        .map(|status| status.success())
-                        .unwrap_or(false);
-                    if tree_gone {
-                        return;
-                    }
-                }
-            }
-            let _ = child.start_kill();
+            Err(_) => kill_child_sync(&self.child),
         }
+    }
+
+    /// Kill and wait for the blocking tree-kill to finish.
+    pub async fn kill_async(&self) {
+        self.killed.store(true, Ordering::Relaxed);
+        let child = Arc::clone(&self.child);
+        let _ = tokio::task::spawn_blocking(move || kill_child_sync(&child)).await;
     }
 
     /// True once the stdout reader saw EOF: the agent process is gone.
@@ -1011,15 +992,93 @@ pub fn project_update(update: SessionUpdate) -> Vec<EventKind> {
 /// Tool payloads can carry generated images/base64. Keep IPC and SQLite
 /// responsive by replacing multi-megabyte tool blobs with a short marker.
 fn cap_tool_payload(value: Option<Value>) -> Option<Value> {
-    const MAX_BYTES: usize = 2_000_000;
+    cap_tool_payload_with_limit(value, 2_000_000)
+}
+
+/// Shared truncation contract: ACP caps at 2 MB, Pi's JSONL driver at 256 KiB.
+pub(crate) fn cap_tool_payload_with_limit(value: Option<Value>, max_bytes: usize) -> Option<Value> {
     let value = value?;
     match serde_json::to_string(&value) {
-        Ok(text) if text.len() > MAX_BYTES => Some(serde_json::json!({
+        Ok(text) if text.len() > max_bytes => Some(serde_json::json!({
             "truncated": true,
             "bytes": text.len(),
             "note": "large tool payload omitted",
         })),
         _ => Some(value),
+    }
+}
+
+/// Cap for one stderr diagnostic line kept in memory; everything past it on
+/// the same line is consumed and dropped so the next line reads normally.
+pub(crate) const STDERR_LINE_CAP: usize = 4096;
+
+/// Line reader that never buffers more than `max_bytes` of a single stderr
+/// line. Unlike `read_until`, a child that emits a huge line without `\n`
+/// cannot grow memory without bound; the rest of the oversized line is still
+/// consumed through its newline (or EOF) so the next line starts clean.
+/// Returns `Ok(0)` at EOF when nothing was read for this line, otherwise the
+/// number of bytes consumed for the line.
+pub(crate) async fn read_capped_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    use tokio::io::AsyncBufReadExt;
+
+    buf.clear();
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let consume = newline.map_or(available.len(), |index| index + 1);
+        // Keep at most the cap, but always consume the whole chunk.
+        let keep = consume.min(max_bytes.saturating_sub(buf.len()));
+        buf.extend_from_slice(&available[..keep]);
+        total += consume;
+        reader.consume(consume);
+        if newline.is_some() {
+            return Ok(total);
+        }
+    }
+}
+
+/// Blocking process-tree kill shared by both drivers. On Windows a `.cmd`/`.bat`
+/// shim runs the real agent as a grandchild, so killing only cmd.exe orphans it
+/// (and its pipes/worktree locks): take the whole tree down.
+pub(crate) fn kill_child_sync(child: &Arc<Mutex<Child>>) {
+    if let Ok(mut child) = child.lock() {
+        // Already exited: no tree left to kill (and the pid may be reused).
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        if let Some(pid) = child.id() {
+            crate::processes::unregister_process(pid);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            if let Some(pid) = child.id() {
+                // Wait for taskkill: dropping the Child (kill_on_drop) or
+                // start_kill() before it walks the tree would orphan the
+                // shim's grandchildren. The child lock keeps it alive here.
+                let tree_gone = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map(|status| status.success())
+                    .unwrap_or(false);
+                if tree_gone {
+                    return;
+                }
+            }
+        }
+        let _ = child.start_kill();
     }
 }
 
@@ -1112,6 +1171,37 @@ mod tests {
         assert_eq!(capped["truncated"], true);
         let small = cap_tool_payload(Some(json!({"ok": true}))).expect("small payload");
         assert_eq!(small["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn read_capped_line_caps_buffering_and_keeps_the_next_line() {
+        let mut payload = vec![b'A'; 1024 * 1024];
+        payload.push(b'\n');
+        payload.extend_from_slice(b"next-line\n");
+        let mut reader = tokio::io::BufReader::new(payload.as_slice());
+        let mut line = Vec::new();
+
+        let first = read_capped_line(&mut reader, &mut line, 4096)
+            .await
+            .expect("oversized line");
+        assert!(first > 0, "bytes from the oversized line were consumed");
+        assert!(line.len() <= 4096, "buffer stayed capped: {}", line.len());
+        assert_eq!(line.len(), 4096, "kept exactly the cap");
+
+        let second = read_capped_line(&mut reader, &mut line, 4096)
+            .await
+            .expect("next line");
+        assert!(second > 0);
+        assert_eq!(
+            line, b"next-line\n",
+            "line after the oversized one is intact"
+        );
+
+        let eof = read_capped_line(&mut reader, &mut line, 4096)
+            .await
+            .expect("eof");
+        assert_eq!(eof, 0);
+        assert!(line.is_empty());
     }
 
     #[test]

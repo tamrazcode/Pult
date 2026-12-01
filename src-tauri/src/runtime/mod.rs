@@ -43,6 +43,17 @@ const CHECKPOINT_REFS_PER_THREAD: usize = 32;
 /// terminal, PTY, background job or gateway must not keep the process alive.
 const SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(6);
 
+/// Hard cap for sandboxed read/write text files (10 MiB): one agent callback
+/// must not read or replace an arbitrarily large file on a worker thread.
+const MAX_SANDBOX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Above this old+new size the diff is skipped: `similar` on huge inputs
+/// burns worker time for a result the UI cannot show anyway.
+const MAX_SANDBOX_DIFF_INPUT_BYTES: usize = 1024 * 1024;
+
+/// Cap for the diff text persisted into `FileChanged`.
+const MAX_SANDBOX_DIFF_BYTES: usize = 256 * 1024;
+
 /// Event fan-out seam: the production sink is the Tauri app handle; tests
 /// record emissions in memory. Payloads are serialized once here. `notify`
 /// posts an OS notification when the window is unfocused (В§5.5); the focus
@@ -337,6 +348,9 @@ struct Inner {
     ptys: Arc<crate::runtime::ptys::PtyRegistry>,
     /// Pre-initialized agent processes (selected provider) ready for a session.
     warm: HashMap<String, WarmConn>,
+    /// Bumped whenever an instance's config may have changed; a warmup that
+    /// started on an older generation must not install its connection.
+    warm_generations: HashMap<String, u64>,
     /// Providers whose warmup is currently in flight (no duplicate spawns).
     warming: std::collections::HashSet<String>,
     /// The agent matrix (В§4.5 config.toml instances; mock fallback).
@@ -722,6 +736,7 @@ impl AgentRuntime {
                 terminals,
                 ptys: Arc::new(crate::runtime::ptys::PtyRegistry::new(sink)),
                 warm: HashMap::new(),
+                warm_generations: HashMap::new(),
                 warming: std::collections::HashSet::new(),
                 instances,
                 config_error,
@@ -778,7 +793,7 @@ impl AgentRuntime {
         instance_id: &str,
         workspace: Option<&str>,
     ) -> Result<(), crate::PultError> {
-        let mut spawn_config = self.spawn_config_for(instance_id)?;
+        let (mut spawn_config, start_gen) = self.spawn_config_and_warm_gen_for(instance_id)?;
         let root =
             match workspace.map(str::trim).filter(|value| !value.is_empty()) {
                 Some(path) => {
@@ -818,6 +833,9 @@ impl AgentRuntime {
             }
             // Project/provider switches can fire several warmup requests while a
             // cold Codex start is still in flight: one spawn is enough.
+            if inner.warm_generations.get(instance_id).copied().unwrap_or(0) != start_gen {
+                return Ok(());
+            }
             if !inner.warming.insert(instance_id.to_string()) {
                 return Ok(());
             }
@@ -858,14 +876,38 @@ impl AgentRuntime {
             spawn_sig,
             created: std::time::Instant::now(),
         };
-        let replaced = {
+        // Never hold the lock across an await: decide inside, act outside.
+        let installed = {
             let mut inner = self.inner.lock().expect("runtime lock poisoned");
-            inner.warm.insert(instance_id.to_string(), warm)
+            let current_gen = inner
+                .warm_generations
+                .get(instance_id)
+                .copied()
+                .unwrap_or(0);
+            let still_enabled = inner
+                .instances
+                .iter()
+                .any(|instance| instance.id == instance_id && instance.enabled);
+            if current_gen != start_gen || !still_enabled {
+                None
+            } else {
+                Some(inner.warm.insert(instance_id.to_string(), warm))
+            }
         };
-        if let Some(old) = replaced {
-            old.conn.kill();
+        match installed {
+            None => {
+                // The provider changed while the CLI was starting: this
+                // connection carries the old config and must never be served.
+                conn.kill_async().await;
+                Ok(())
+            }
+            Some(old) => {
+                if let Some(old) = old {
+                    old.conn.kill_async().await;
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     /// Takes the matching warm connection, discarding stale or mismatched ones.
@@ -1115,6 +1157,38 @@ impl AgentRuntime {
                 .find(|i| i.id == instance_id)
                 .cloned()
         };
+        self.spawn_config_from_spec(spec, instance_id)
+    }
+
+    /// Spec plus its warm generation from the SAME lock, so a config swap
+    /// between reading the spec and registering the warmup is detectable.
+    fn spawn_config_and_warm_gen_for(
+        &self,
+        instance_id: &str,
+    ) -> Result<(SpawnConfig, u64), crate::PultError> {
+        let (spec, gen) = {
+            let inner = self.inner.lock().expect("runtime lock poisoned");
+            (
+                inner
+                    .instances
+                    .iter()
+                    .find(|i| i.id == instance_id)
+                    .cloned(),
+                inner
+                    .warm_generations
+                    .get(instance_id)
+                    .copied()
+                    .unwrap_or(0),
+            )
+        };
+        Ok((self.spawn_config_from_spec(spec, instance_id)?, gen))
+    }
+
+    fn spawn_config_from_spec(
+        &self,
+        spec: Option<crate::config::InstanceSpec>,
+        instance_id: &str,
+    ) -> Result<SpawnConfig, crate::PultError> {
         let Some(spec) = spec else {
             return Err(crate::PultError::internal(format!(
                 "unknown instance {instance_id}"
@@ -1249,15 +1323,29 @@ impl AgentRuntime {
         }
         crate::config::save_instances(&crate::pult_home(), &cleaned)?;
         // Warm processes are stale for every removed or saved instance.
-        let old_ids: Vec<String> = previous.iter().map(|spec| spec.id.clone()).collect();
-        for id in old_ids.iter().chain(cleaned.iter().map(|spec| &spec.id)) {
+        let mut affected_ids: Vec<String> = previous.iter().map(|spec| spec.id.clone()).collect();
+        affected_ids.extend(cleaned.iter().map(|spec| spec.id.clone()));
+        affected_ids.sort();
+        affected_ids.dedup();
+        for id in &affected_ids {
             self.pool.invalidate_instance(id);
         }
-        {
+        let stale_warm: Vec<Arc<AgentConn>> = {
             let mut inner = self.inner.lock().expect("runtime lock poisoned");
             inner.instances = cleaned;
             // A successful save replaces the broken file we complained about.
             inner.config_error = None;
+            let mut stale = Vec::new();
+            for id in &affected_ids {
+                *inner.warm_generations.entry(id.clone()).or_insert(0) += 1;
+                if let Some(warm) = inner.warm.remove(id) {
+                    stale.push(warm.conn);
+                }
+            }
+            stale
+        };
+        for conn in stale_warm {
+            conn.kill();
         }
         Ok(())
     }
@@ -2238,7 +2326,7 @@ impl AgentRuntime {
             if still_active {
                 tracing::warn!(target: "pult::runtime", run_id = %grace_run,
                     "agent ignored cancel; force-killing the run");
-                runtime.kill_run(&grace_run);
+                runtime.kill_run_async(&grace_run).await;
             }
         });
         Ok(())
@@ -2256,22 +2344,38 @@ impl AgentRuntime {
     /// Force-kills a run's agent process (thread delete: a wedged agent may
     /// ignore `session/cancel` and keep its worktree files open).
     pub fn kill_run(&self, run_id: &str) {
-        let found = {
-            let inner = self.inner.lock().expect("runtime lock poisoned");
-            inner
-                .runs
-                .get(run_id)
-                .map(|state| (Arc::clone(&state.conn), state.owner_token.clone()))
+        let Some((conn, owner_token)) = self.run_kill_target(run_id) else {
+            return;
         };
-        if let Some((conn, owner_token)) = found {
-            conn.kill();
-            // The process is gone: its terminals are unreachable.
-            let terminals = {
-                let inner = self.inner.lock().expect("runtime lock poisoned");
-                Arc::clone(&inner.terminals)
-            };
-            terminals.release_owner(&owner_token);
-        }
+        conn.kill();
+        // The process is gone: its terminals are unreachable.
+        self.release_run_terminals(&owner_token);
+    }
+
+    /// Async twin for runtime/IPC tasks: `taskkill` runs on a blocking pool
+    /// thread instead of stalling a Tokio worker.
+    pub async fn kill_run_async(&self, run_id: &str) {
+        let Some((conn, owner_token)) = self.run_kill_target(run_id) else {
+            return;
+        };
+        conn.kill_async().await;
+        self.release_run_terminals(&owner_token);
+    }
+
+    fn run_kill_target(&self, run_id: &str) -> Option<(Arc<AgentConn>, String)> {
+        let inner = self.inner.lock().expect("runtime lock poisoned");
+        inner
+            .runs
+            .get(run_id)
+            .map(|state| (Arc::clone(&state.conn), state.owner_token.clone()))
+    }
+
+    fn release_run_terminals(&self, owner_token: &str) {
+        let terminals = {
+            let inner = self.inner.lock().expect("runtime lock poisoned");
+            Arc::clone(&inner.terminals)
+        };
+        terminals.release_owner(owner_token);
     }
 
     /// Route a permission answer from the UI into the run's queue.
@@ -3548,33 +3652,55 @@ async fn run_turn(task: RunTask) -> Result<(), crate::PultError> {
                             }
                         }
                         ClientRequest::ReadFile { request_id, params } => {
-                            let reply = read_file_sandboxed(&root, &params);
+                            // File IO + UTF-8 decode must not stall a Tokio
+                            // worker; the agent is waiting on this reply.
+                            let root = root.clone();
+                            let reply = match tokio::task::spawn_blocking(move || {
+                                read_file_sandboxed(&root, &params)
+                            })
+                            .await
+                            {
+                                Ok(reply) => reply,
+                                Err(err) => Err(fs_error(format!("read task: {err}"))),
+                            };
                             let _ = conn.respond_client(request_id, reply).await;
                         }
                         ClientRequest::WriteFile { request_id, params } => {
                             // Supervised writes need an approval for this exact
                             // path; a direct callback must not bypass the card.
+                            // Approval check and write share one blocking task so
+                            // they stay ordered and off the async worker.
                             let mode = runtime.permission_mode_for(&thread_id);
-                            if let Err(message) =
-                                crate::runtime::permissions::authorize_write(
-                                    mode,
-                                    &approval_grants,
-                                    &root,
-                                    &params.path,
-                                )
-                            {
-                                let _ = conn
-                                    .respond_client(
-                                        request_id,
-                                        Err(crate::protocol::jsonrpc::RpcError::new(
-                                            -32000,
-                                            message,
-                                        )),
-                                    )
-                                    .await;
-                                continue;
-                            }
-                            let (reply, change) = write_file_sandboxed(&root, &params);
+                            let grants = approval_grants.clone();
+                            let root = root.clone();
+                            let result = tokio::task::spawn_blocking(move || {
+                                match crate::runtime::permissions::authorize_write(
+                                    mode, &grants, &root, &params.path,
+                                ) {
+                                    Ok(()) => Ok(write_file_sandboxed(&root, &params)),
+                                    Err(message) => Err(message),
+                                }
+                            })
+                            .await;
+                            let (reply, change) = match result {
+                                Ok(Ok(written)) => written,
+                                Ok(Err(message)) => {
+                                    let _ = conn
+                                        .respond_client(
+                                            request_id,
+                                            Err(crate::protocol::jsonrpc::RpcError::new(
+                                                -32000,
+                                                message,
+                                            )),
+                                        )
+                                        .await;
+                                    continue;
+                                }
+                                Err(err) => (
+                                    Err(fs_error(format!("write task: {err}"))),
+                                    None,
+                                ),
+                            };
                             if let Some((path, diff, added, removed)) = change {
                                 let flushed = batcher.push(EventKind::FileChanged {
                                     path,
@@ -3987,18 +4113,39 @@ impl AgentRuntime {
     /// destructor runs and `kill_on_drop` never fires — this is the explicit
     /// shutdown that must run on `RunEvent::Exit`.
     pub fn shutdown_agents(&self) -> usize {
-        let mut conns: Vec<Arc<AgentConn>> = Vec::new();
-        if let Ok(inner) = self.inner.lock() {
-            conns.extend(inner.runs.values().map(|run| Arc::clone(&run.conn)));
-            conns.extend(inner.warm.values().map(|warm| Arc::clone(&warm.conn)));
-        }
-        conns.extend(self.pool.conns());
+        let conns = self.shutdown_agent_conns();
         let total = conns.len();
         for conn in conns {
             conn.kill();
         }
         tracing::info!(target: "pult::processes", agents = total, "shutdown: agent trees killed");
         total
+    }
+
+    /// Async twin of [`Self::shutdown_agents`]: every `taskkill` runs on the
+    /// blocking pool, concurrently, so app exit does not stall a Tokio worker.
+    pub async fn shutdown_agents_async(&self) -> usize {
+        let conns = self.shutdown_agent_conns();
+        let total = conns.len();
+        let mut kills = tokio::task::JoinSet::new();
+        for conn in conns {
+            kills.spawn(async move { conn.kill_async().await });
+        }
+        while kills.join_next().await.is_some() {}
+        tracing::info!(target: "pult::processes", agents = total, "shutdown: agent trees killed");
+        total
+    }
+
+    /// Every agent process the runtime owns: active runs, warm-up spawns and
+    /// parked idle sessions.
+    fn shutdown_agent_conns(&self) -> Vec<Arc<AgentConn>> {
+        let mut conns: Vec<Arc<AgentConn>> = Vec::new();
+        if let Ok(inner) = self.inner.lock() {
+            conns.extend(inner.runs.values().map(|run| Arc::clone(&run.conn)));
+            conns.extend(inner.warm.values().map(|warm| Arc::clone(&warm.conn)));
+        }
+        conns.extend(self.pool.conns());
+        conns
     }
 
     /// App exit: stop subsystems that would otherwise outlive the process,
@@ -4012,7 +4159,7 @@ impl AgentRuntime {
         if let Some(gateway) = self.gateway.get() {
             gateway.begin_shutdown();
         }
-        self.shutdown_agents();
+        self.shutdown_agents_async().await;
         let (terminals, ptys) = {
             let inner = self.inner.lock().expect("runtime lock poisoned");
             (Arc::clone(&inner.terminals), Arc::clone(&inner.ptys))
@@ -4870,6 +5017,16 @@ fn request_id_key(id: &RequestId) -> String {
 
 fn read_file_sandboxed(root: &Path, params: &ReadTextFileParams) -> ClientReply {
     let path = safe_path(root, &params.path)?;
+    let meta = std::fs::metadata(&path)
+        .map_err(|e| fs_error(format!("{}: {e}", params.path)))?;
+    if meta.len() > MAX_SANDBOX_FILE_BYTES {
+        return Err(fs_error(format!(
+            "{}: {} bytes exceeds the {} MiB sandbox read limit",
+            params.path,
+            meta.len(),
+            MAX_SANDBOX_FILE_BYTES / (1024 * 1024)
+        )));
+    }
     let content =
         std::fs::read_to_string(&path).map_err(|e| fs_error(format!("{}: {e}", params.path)))?;
     // Keep CRLF and the trailing newline intact: only slice when the agent
@@ -4913,6 +5070,32 @@ fn write_file_sandboxed(
         Ok(path) => path,
         Err(err) => return (Err(err), None),
     };
+    // Refuse before touching the filesystem: a rejected write must leave the
+    // existing file exactly as it was.
+    if params.content.len() as u64 > MAX_SANDBOX_FILE_BYTES {
+        return (
+            Err(fs_error(format!(
+                "{}: content is {} bytes, over the {} MiB sandbox write limit",
+                params.path,
+                params.content.len(),
+                MAX_SANDBOX_FILE_BYTES / (1024 * 1024)
+            ))),
+            None,
+        );
+    }
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > MAX_SANDBOX_FILE_BYTES {
+            return (
+                Err(fs_error(format!(
+                    "{}: existing file is {} bytes, over the {} MiB sandbox limit",
+                    params.path,
+                    meta.len(),
+                    MAX_SANDBOX_FILE_BYTES / (1024 * 1024)
+                ))),
+                None,
+            );
+        }
+    }
     // Missing file → empty old text. An existing non-UTF8 file is NOT empty:
     // overwriting it as if it were would silently destroy binary content.
     let old = match std::fs::read(&path) {
@@ -4940,10 +5123,36 @@ fn write_file_sandboxed(
         return (Err(fs_error(format!("{}: {e}", params.path))), None);
     }
     let shown_path = relative_display_path(root, &path);
-    let diff = unified_diff(&shown_path, &old, &params.content);
-    let (added, removed) = diff_stats(&diff);
+    let (diff, added, removed) = sandbox_diff(&shown_path, &old, &params.content);
     let change = (shown_path, diff, added, removed);
     (Ok(serde_json::json!({})), Some(change))
+}
+
+/// Diff for the Changed files panel. Above the input cap `similar` is skipped
+/// entirely; otherwise stats are counted from the full diff and only the text
+/// that reaches the event stream is truncated (on a char boundary).
+fn sandbox_diff(path: &str, old: &str, new: &str) -> (String, u64, u64) {
+    if old.len().saturating_add(new.len()) > MAX_SANDBOX_DIFF_INPUT_BYTES {
+        return (
+            format!(
+                "--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n (diff omitted: exceeds size limit)\n"
+            ),
+            0,
+            0,
+        );
+    }
+    let diff = unified_diff(path, old, new);
+    let (added, removed) = diff_stats(&diff);
+    if diff.len() <= MAX_SANDBOX_DIFF_BYTES {
+        return (diff, added, removed);
+    }
+    let mut cut = MAX_SANDBOX_DIFF_BYTES;
+    while !diff.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut capped = diff[..cut].to_string();
+    capped.push_str("\n... (diff truncated)\n");
+    (capped, added, removed)
 }
 
 /// Unified diff of oldв†’new (3 context lines, same header style as git).

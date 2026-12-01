@@ -89,6 +89,13 @@ impl AgentConn {
         }
     }
 
+    pub async fn kill_async(&self) {
+        match self {
+            Self::Acp(conn) => conn.kill_async().await,
+            Self::Pi(conn) => conn.kill_async().await,
+        }
+    }
+
     pub async fn initialize(&self) -> Result<InitializeResult, DriverError> {
         match self {
             Self::Acp(conn) => conn.initialize().await,
