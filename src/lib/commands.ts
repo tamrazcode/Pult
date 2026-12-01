@@ -2,6 +2,7 @@ import { useSettingsStore } from "../stores/settings";
 import { useProjectsStore } from "../stores/projects";
 import { useUiStore } from "../stores/ui";
 import { translate } from "./i18n";
+import type { PluginCommandDef, PluginInfo } from "./ipc";
 
 /** Where a command navigates or what context it needs. */
 export interface CommandCtx {
@@ -200,6 +201,26 @@ export const STATIC_COMMANDS: Command[] = [
     run: () => useSettingsStore.getState().setTheme("graphite"),
   },
 ];
+
+/** Palette commands contributed by enabled plugins. */
+export function buildPluginCommands(
+  plugins: PluginInfo[],
+  runPluginCommand: (plugin: PluginInfo, command: PluginCommandDef) => void | Promise<unknown>,
+): Command[] {
+  return plugins
+    .filter((plugin) => plugin.enabled === true)
+    .flatMap((plugin) =>
+      (plugin.commandDefs ?? []).map((def) => ({
+        id: `plugin.${plugin.id}.${def.id}`,
+        title: def.title ?? def.id,
+        section: "actions" as const,
+        keywords: [plugin.name, plugin.id, def.id, def.description ?? ""].filter(Boolean).join(" "),
+        run: () => {
+          void Promise.resolve(runPluginCommand(plugin, def)).catch(() => {});
+        },
+      })),
+    );
+}
 
 /**
  * Full palette command list: static commands plus one per recent thread

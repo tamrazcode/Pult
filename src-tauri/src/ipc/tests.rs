@@ -633,3 +633,10 @@ fn p2_4_ipc_submodules_and_reexports_exist() {
         Some("opencode")
     );
 }
+
+#[test]
+fn p3_2_plugin_sandbox_api_exists() {
+    let _ = crate::plugins::read_sandboxed_entry_in;
+    let _ = crate::plugins::validate_sandbox_output;
+    let _ = crate::plugins::plugins_read_entry;
+}

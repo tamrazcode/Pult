@@ -374,6 +374,7 @@ pub fn run() {
             ipc::app_notify,
             plugins::plugins_list,
             plugins::plugins_set_enabled,
+            plugins::plugins_read_entry,
             ipc::threads_create,
             ipc::threads_list,
             ipc::projects_list,

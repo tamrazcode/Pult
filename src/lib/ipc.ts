@@ -126,16 +126,61 @@ export function appNotify(title: string, body: string): Promise<void> {
   return invokeRequired<void>("app_notify", { title, body });
 }
 
+export type PluginEntryKind = "command" | "slot";
+
+/** One palette command contributed by a plugin. */
+export interface PluginCommandDef {
+  id: string;
+  /** Palette label; the id is used when absent. */
+  title?: string;
+  description?: string;
+  /** Script file inside the plugin directory. */
+  entry: string;
+}
+
+/** One UI slot contributed by a plugin. */
+export interface PluginSlotDef {
+  id: string;
+  /** Host surface id, e.g. "chat.header". */
+  mount: string;
+  /** Script file inside the plugin directory. */
+  entry: string;
+}
+
+/** Script source the sandboxed runtime executes for one command or slot. */
+export interface PluginEntryBundle {
+  pluginId: string;
+  entryId: string;
+  kind: PluginEntryKind;
+  script: string;
+  mount?: string | null;
+  timeoutMs?: number;
+}
+
+/** Host actions a plugin may ask for; everything else is rejected. */
+export type PluginAction =
+  { type: "notify"; text?: string; message?: string } | { type: "insertDraft"; text: string };
+
+/** Sanitized value a plugin entry may render. */
+export interface PluginRenderOutput {
+  badge?: string;
+  text?: string;
+  items?: string[];
+  actions?: PluginAction[];
+}
+
 export interface PluginInfo {
   id: string;
   name: string;
   version: string;
-  description: string | null;
-  author: string | null;
+  description?: string | null;
+  author?: string | null;
   path: string;
   enabled: boolean;
   commands: string[];
   slots: string[];
+  commandDefs?: PluginCommandDef[];
+  slotDefs?: PluginSlotDef[];
 }
 
 export interface PluginList {
@@ -149,6 +194,15 @@ export function pluginsList(): Promise<PluginList> {
 
 export function pluginsSetEnabled(id: string, enabled: boolean): Promise<void> {
   return invokeRequired<void>("plugins_set_enabled", { id, enabled });
+}
+
+/** Reads one plugin entry's script; the caller runs it only in the sandbox. */
+export function pluginsReadEntry(
+  id: string,
+  kind: PluginEntryKind,
+  entryId: string,
+): Promise<PluginEntryBundle> {
+  return invokeRequired<PluginEntryBundle>("plugins_read_entry", { id, kind, entryId });
 }
 
 // ---- threads ----

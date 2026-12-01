@@ -6,17 +6,31 @@ import { useProjectsStore } from "../../stores/projects";
 import { useUiStore } from "../../stores/ui";
 import {
   buildCommands,
+  buildPluginCommands,
   COMMAND_SECTION_KEYS,
   type Command,
   type CommandSection,
 } from "../../lib/commands";
 import { bindingFor, formatBinding, matchesBinding } from "../../lib/hotkeys";
+import {
+  pluginsList,
+  type PluginCommandDef,
+  type PluginInfo,
+  type PluginRenderOutput,
+} from "../../lib/ipc";
+import { executePluginCommand } from "../../lib/pluginSandbox";
+import { isTauri } from "../../lib/tauri";
 import { useSettingsStore } from "../../stores/settings";
 import { useT } from "../../lib/i18n";
 
 interface Props {
   open: boolean;
   onClose: () => void;
+  plugins?: PluginInfo[];
+  runPluginCommand?: (
+    plugin: PluginInfo,
+    command: PluginCommandDef,
+  ) => Promise<PluginRenderOutput | void>;
 }
 
 /**
@@ -24,13 +38,14 @@ interface Props {
  * same command registry that hotkeys dispatch through. Keyboard-complete:
  * ↑↓ move, Enter runs, Esc closes, type-to-filter.
  */
-export function CommandPalette({ open, onClose }: Props) {
+export function CommandPalette({ open, onClose, plugins, runPluginCommand }: Props) {
   const t = useT();
   const router = useRouter();
   const threads = useThreadsStore((s) => s.threads);
   const keybindings = useSettingsStore((s) => s.keybindings);
   const [query, setQuery] = useState("");
   const [cursor, setCursor] = useState(0);
+  const [loadedPlugins, setLoadedPlugins] = useState<PluginInfo[]>([]);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -40,7 +55,31 @@ export function CommandPalette({ open, onClose }: Props) {
 
   const navigate = useMemo(() => (path: string) => void router.navigate({ to: path }), [router]);
 
-  const commands = useMemo(() => buildCommands({ navigate }, threads), [navigate, threads]);
+  useEffect(() => {
+    if (plugins !== undefined || !open || !isTauri()) return;
+    let cancelled = false;
+    void pluginsList()
+      .then((list) => {
+        if (!cancelled) setLoadedPlugins(list.plugins);
+      })
+      .catch(() => {
+        if (!cancelled) setLoadedPlugins([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, plugins]);
+
+  const activePlugins = plugins ?? loadedPlugins;
+  const activePluginRunner = runPluginCommand ?? executePluginCommand;
+
+  const commands = useMemo(
+    () => [
+      ...buildCommands({ navigate }, threads),
+      ...buildPluginCommands(activePlugins, activePluginRunner),
+    ],
+    [navigate, threads, activePlugins, activePluginRunner],
+  );
   const titleOf = useCallback(
     (command: Command) =>
       command.title?.trim() ? command.title : command.titleKey ? t(command.titleKey) : command.id,

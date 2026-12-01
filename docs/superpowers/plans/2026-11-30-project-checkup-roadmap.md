@@ -186,6 +186,13 @@ Final run `bg-1796084698562-20` passed with exit code 0.
 - [x] Added `katexWoff2Only()` in `vite.config.ts`, removing 40 redundant `.woff`/`.ttf` KaTeX font files from `dist/assets/` while keeping all `.woff2` fonts.
 - [x] Verified with `pnpm.cmd typecheck && pnpm.cmd lint && pnpm.cmd test` (`bg-1796088752174-31`: 85 files, 647 passed, 14 skipped) and `pnpm.cmd tauri build --no-bundle`.
 
+## P3-2. Sandboxed plugin runtime
+
+- [x] Confirmed P3-2 regression tests failing before implementation (`bg-1796089156339-33`, `bg-1796089156517-34`, `bg-1796089705283-37`): `tests/p3-2-plugin-sandbox.test.tsx`, `p3_2_plugin_sandbox_api_exists`, `p3_2_plugins_read_entry_*`, `CommandPalette` plugin command execution, and `notify` action handling.
+- [x] Implemented confined entry loader and output validator in `src-tauri/src/plugins/mod.rs`: extended `PluginInfo` with `commandDefs` / `slotDefs` (preserving legacy string entries), added `read_sandboxed_entry_in` (`.js`/`.mjs` confinement, UNC/root/traversal rejection, symlink escape check, size cap), added `validate_sandbox_output`, and registered `plugins_read_entry` in `src-tauri/src/lib.rs`.
+- [x] Built null-origin sandbox runtime in `src/lib/pluginSandbox.ts` (strict CSP, nonce-bound `postMessage`, hidden `sandbox="allow-scripts"` iframe without `allow-same-origin`, timeout cleanup, allow-listed `notify`/`insertDraft` actions), `PluginSlotHost.tsx` mounted in `ChatHeader.tsx`, and `CommandPalette.tsx` / `src/lib/commands.ts` plugin command execution.
+- [x] Verified with `pnpm.cmd typecheck && pnpm.cmd lint && pnpm.cmd test` (`bg-1796090113182-38`: 86 files, 652 passed, 14 skipped) and Rust Clippy / tests / `pnpm.cmd tauri build --no-bundle` (`bg-1796090180292-39`).
+
 ### Подготовка следующих пунктов
 
 - P0-4. `browser::resolve_local` выбирает корень, у SVG два места записи заголовков для GET и HEAD. Сохранить привязку относительных ресурсов и сравнивать канонические формы Windows. Для теста есть локальный помощник `StaticServer`.

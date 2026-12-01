@@ -2,12 +2,13 @@ import { useEffect, useState } from "react";
 import { GitBranch, Pencil, Pin, PinOff, ChevronLeft, Plug } from "lucide-react";
 import { useRouter } from "@tanstack/react-router";
 import { isTauri } from "../../lib/tauri";
-import { mcpActiveForThread } from "../../lib/ipc";
+import { mcpActiveForThread, pluginsList, type PluginInfo } from "../../lib/ipc";
 import { useProjectsStore } from "../../stores/projects";
 import { useRunsStore } from "../../stores/runs";
 import { useThreadsStore } from "../../stores/threads";
 import { useUiStore } from "../../stores/ui";
 import { PanelToggleButtons, SidebarToggleButton, WindowControls } from "../layout/WindowChrome";
+import { PluginSlotHost } from "../plugins/PluginSlotHost";
 import { projectInitials, projectMonogram } from "../../lib/projectColor";
 import { useT } from "../../lib/i18n";
 
@@ -62,6 +63,21 @@ export function ChatHeader({ title, threadId }: { title?: string; threadId?: str
       cancelled = true;
     };
   }, [threadId, instanceId]);
+  const [plugins, setPlugins] = useState<PluginInfo[]>([]);
+  useEffect(() => {
+    if (!isTauri()) return;
+    let cancelled = false;
+    pluginsList()
+      .then((list) => {
+        if (!cancelled) setPlugins(list.plugins);
+      })
+      .catch(() => {
+        if (!cancelled) setPlugins([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(fallbackTitle);
 
@@ -195,6 +211,7 @@ export function ChatHeader({ title, threadId }: { title?: string; threadId?: str
           {t("sidebar.worktree")}
         </span>
       )}
+      {plugins.length > 0 && <PluginSlotHost mount="chat.header" plugins={plugins} />}
       <div data-tauri-drag-region className="min-w-2 flex-1" />
       {threadId && !isSubagent && (
         <button
