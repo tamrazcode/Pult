@@ -52,7 +52,6 @@ export interface LocalProfile {
 
 interface SettingsState {
   theme: ThemeName;
-  accentHue: number | null;
   permissionMode: PermissionMode;
   /** Local-only identity used by the profile card and notifications. */
   profile: LocalProfile | null;
@@ -92,7 +91,6 @@ interface SettingsState {
   modelPrefs: Record<string, ProviderModelPrefs>;
   modelsDisabledAll: Record<string, boolean>;
   setTheme: (theme: ThemeName) => void;
-  setAccentHue: (hue: number | null) => void;
   setPermissionMode: (mode: PermissionMode) => void;
   setConfirmDeleteThread: (value: boolean) => void;
   setSendKey: (value: "enter" | "mod-enter") => void;
@@ -180,7 +178,6 @@ export function sanitizeProfile(value: unknown): LocalProfile | null {
 
 export const useSettingsStore = create<SettingsState>((set, get) => ({
   theme: "graphite",
-  accentHue: null,
   permissionMode: "supervised",
   profile: null,
   language: "en",
@@ -203,13 +200,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   modelsDisabledAll: {},
   setTheme: (theme) => {
     set({ theme });
-    applyTheme(theme, get().accentHue);
+    applyTheme(theme);
     if (isTauri()) void settingsSet("theme", theme).catch(() => {});
-  },
-  setAccentHue: (hue) => {
-    set({ accentHue: hue });
-    applyTheme(get().theme, hue);
-    if (isTauri()) void settingsSet("accent_hue", hue).catch(() => {});
   },
   setPermissionMode: (permissionMode) => {
     set({ permissionMode });
@@ -351,7 +343,6 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     if (!isTauri()) return;
     const [
       theme,
-      accentHue,
       permissionMode,
       keybindings,
       favoriteModels,
@@ -373,7 +364,6 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       modelPrefsList,
     ] = await Promise.all([
       settingsGet("theme").catch(() => null),
-      settingsGet("accent_hue").catch(() => null),
       settingsGet("permission_mode").catch(() => null),
       settingsGet("keybindings").catch(() => null),
       settingsGet("favorite_models").catch(() => null),
@@ -395,8 +385,6 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       providersModelPrefsList().catch(() => [] as ProviderModelPrefs[]),
     ]);
     const resolvedTheme = isThemeName(theme) ? theme : "graphite";
-    const resolvedHue =
-      typeof accentHue === "number" && accentHue >= 0 && accentHue < 360 ? accentHue : null;
     const resolvedMode =
       permissionMode === "supervised" ||
       permissionMode === "auto_edit" ||
@@ -409,7 +397,6 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     applyLocale(resolvedLanguage);
     set({
       theme: resolvedTheme,
-      accentHue: resolvedHue,
       permissionMode: resolvedMode,
       language: resolvedLanguage,
       profile: resolvedProfile,
@@ -472,7 +459,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         };
       });
     }
-    applyTheme(resolvedTheme, resolvedHue);
+    applyTheme(resolvedTheme);
     useGitStore.setState({ viewMode: diffViewMode === "split" ? "split" : "unified" });
   },
 }));

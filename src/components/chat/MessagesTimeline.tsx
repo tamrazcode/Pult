@@ -83,7 +83,7 @@ export function computeUserClampHeight(viewportHeight: number): number {
 
 export function MessagesTimeline({ threadId }: { threadId?: string }) {
   const t = useT();
-  const { runs, views, entries, activeRun, view } = useThreadTimeline(threadId);
+  const { runs, views, entries, activeRun, view, plan } = useThreadTimeline(threadId);
   const runId = activeRun?.id;
   const pendingUser = useRunsStore((s) => (threadId ? s.pendingUserByThread[threadId] : undefined));
   const subagents = useThreadSubagents(threadId);
@@ -165,7 +165,7 @@ export function MessagesTimeline({ threadId }: { threadId?: string }) {
     entries.length > 0 ||
     subagents.length > 0 ||
     nativeGroups.length > 0 ||
-    (view?.plan?.length ?? 0) > 0 ||
+    (plan?.length ?? 0) > 0 ||
     view?.pendingApproval !== undefined ||
     view?.error !== undefined;
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -453,7 +453,7 @@ export function MessagesTimeline({ threadId }: { threadId?: string }) {
             </div>
           )}
 
-          {view.plan && view.plan.length > 0 && <PlanCard entries={view.plan} />}
+          {plan && plan.length > 0 && <PlanCard entries={plan} />}
 
           {view.pendingApproval && runId && (
             <ApprovalCard runId={runId} approval={view.pendingApproval} />

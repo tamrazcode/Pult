@@ -147,6 +147,7 @@ export function AppTopBar(): ReactElement {
         data-tauri-drag-region
         className="flex min-w-0 flex-1 items-center gap-2"
       />
+      <PanelToggleButtons />
     </header>
   );
 }
@@ -169,9 +170,11 @@ export function HeaderContent({
   if (chrome?.enabled) {
     if (!chrome.target) return null;
     return createPortal(
-      <div className="group/header relative flex min-w-0 flex-1 items-center gap-2 select-none">
+      <div
+        data-tauri-drag-region
+        className="group/header relative flex min-w-0 flex-1 items-center gap-2 select-none"
+      >
         {children}
-        {!hidePanels && <PanelToggleButtons />}
       </div>,
       chrome.target,
     );

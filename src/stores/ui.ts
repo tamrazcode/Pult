@@ -31,6 +31,32 @@ export const SIDEBAR_MIN = 220;
 export const SIDEBAR_MAX = 480;
 export const RIGHT_PANEL_MIN = 300;
 export const RIGHT_PANEL_MAX = 720;
+/** Minimum width kept for the center workspace while rails are open. */
+export const CENTER_MIN_WIDTH = 640;
+
+/** Width budget for one rail so the center keeps CENTER_MIN_WIDTH. */
+export function railMaxWidth(
+  viewport: number,
+  otherRailWidth: number,
+  nominalMax: number,
+  min: number,
+  gutters: number,
+): number {
+  return Math.max(
+    min,
+    Math.min(nominalMax, viewport - CENTER_MIN_WIDTH - gutters - otherRailWidth),
+  );
+}
+
+/** Whether both rails can stay open with the center at its minimum width. */
+export function railsFit(
+  viewport: number,
+  sidebarWidth: number,
+  rightPanelWidth: number,
+  gutters: number,
+): boolean {
+  return viewport - sidebarWidth - rightPanelWidth - gutters >= CENTER_MIN_WIDTH;
+}
 
 interface UiState {
   sidebarOpen: boolean;

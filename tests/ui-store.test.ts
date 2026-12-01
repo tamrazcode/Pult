@@ -15,7 +15,7 @@ vi.mock("../src/lib/tauri", () => ({
   isTauri: () => true,
 }));
 
-import { useUiStore } from "../src/stores/ui";
+import { CENTER_MIN_WIDTH, railMaxWidth, railsFit, useUiStore } from "../src/stores/ui";
 
 describe("ui store", () => {
   beforeEach(() => {
@@ -40,6 +40,17 @@ describe("ui store", () => {
   it("toggles the right panel", () => {
     useUiStore.getState().toggleRightPanel();
     expect(useUiStore.getState().rightPanelOpen).toBe(true);
+  });
+
+  it("keeps the center at its minimum width when sizing rails", () => {
+    const gutters = 32;
+    expect(railsFit(1440, 288, 420, gutters)).toBe(true);
+    expect(railsFit(1268, 288, 420, gutters)).toBe(false);
+    expect(railMaxWidth(1268, 0, 720, 300, gutters)).toBe(596);
+    expect(railMaxWidth(1040, 288, 720, 300, gutters)).toBe(
+      Math.max(300, 1040 - CENTER_MIN_WIDTH - gutters - 288),
+    );
+    expect(railMaxWidth(1040, 900, 720, 300, gutters)).toBe(300);
   });
 
   it("keeps the process event detail", () => {

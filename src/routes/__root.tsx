@@ -30,9 +30,21 @@ import { isTauri } from "../lib/tauri";
 import { useT } from "../lib/i18n";
 import { useProjectsStore } from "../stores/projects";
 import { useSettingsStore } from "../stores/settings";
-import { hydrateLayout, useUiStore } from "../stores/ui";
+import {
+  hydrateLayout,
+  RIGHT_PANEL_MAX,
+  RIGHT_PANEL_MIN,
+  railMaxWidth,
+  railsFit,
+  SIDEBAR_MAX,
+  SIDEBAR_MIN,
+  useUiStore,
+} from "../stores/ui";
 import { useRunsStore } from "../stores/runs";
 import { useThreadsStore } from "../stores/threads";
+
+/** Paddings, gaps and resize handles between the center and the rails. */
+const RAIL_GUTTERS = 32;
 
 export const Route = createRootRoute({
   component: RootLayout,
@@ -70,6 +82,7 @@ function RootLayout() {
   const selectedProjectId = useProjectsStore((s) => s.selectedProjectId);
   const projects = useProjectsStore((s) => s.projects);
   const [resizing, setResizing] = useState(false);
+  const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const router = useRouter();
   const onboarding = useRouterState({ select: (s) => s.location.pathname === "/welcome" });
   const pathname = useRouterState({ select: (s) => s.location.pathname });
@@ -198,35 +211,51 @@ function RootLayout() {
     return () => window.removeEventListener("resize", onResize);
   }, [pathname]);
 
-  // Shrinking the window with both side rails open must not crush the chat.
   useEffect(() => {
-    const onResize = () => {
-      const store = useUiStore.getState();
-      if (window.innerWidth < 1180 && store.sidebarOpen && store.rightPanelOpen) {
-        store.toggleSidebar();
-      }
-    };
+    const onResize = () => setViewportWidth(window.innerWidth);
     window.addEventListener("resize", onResize);
-    onResize();
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  // Below 1180px both rails cannot stay open: opening one closes the other, so
-  // the button the user just pressed always wins.
+  // Keep the workspace readable: both rails together must leave the center at
+  // least CENTER_MIN_WIDTH wide. The rail the user just opened wins; a shrinking
+  // window sheds the sidebar first. Persisted widths are clamped to the budget.
   const prevSidebarOpen = useRef(sidebarOpen);
-  const prevRightPanelOpen = useRef(rightPanelOpen);
   useEffect(() => {
-    if (window.innerWidth < 1180) {
+    if (
+      sidebarOpen &&
+      rightPanelOpen &&
+      !railsFit(viewportWidth, sidebarWidth, rightPanelWidth, RAIL_GUTTERS)
+    ) {
       const store = useUiStore.getState();
-      if (sidebarOpen && !prevSidebarOpen.current && store.rightPanelOpen) {
-        store.toggleRightPanel();
-      } else if (rightPanelOpen && !prevRightPanelOpen.current && store.sidebarOpen) {
-        store.toggleSidebar();
-      }
+      if (!prevSidebarOpen.current) store.toggleRightPanel();
+      else store.toggleSidebar();
+    }
+
+    const current = useUiStore.getState();
+    if (current.rightPanelOpen) {
+      const budget = railMaxWidth(
+        viewportWidth,
+        current.sidebarOpen ? current.sidebarWidth : 0,
+        RIGHT_PANEL_MAX,
+        RIGHT_PANEL_MIN,
+        RAIL_GUTTERS,
+      );
+      if (current.rightPanelWidth > budget) current.setRightPanelWidth(budget);
+    }
+    const afterRight = useUiStore.getState();
+    if (afterRight.sidebarOpen) {
+      const budget = railMaxWidth(
+        viewportWidth,
+        afterRight.rightPanelOpen ? afterRight.rightPanelWidth : 0,
+        SIDEBAR_MAX,
+        SIDEBAR_MIN,
+        RAIL_GUTTERS,
+      );
+      if (afterRight.sidebarWidth > budget) afterRight.setSidebarWidth(budget);
     }
     prevSidebarOpen.current = sidebarOpen;
-    prevRightPanelOpen.current = rightPanelOpen;
-  }, [sidebarOpen, rightPanelOpen]);
+  }, [viewportWidth, sidebarOpen, rightPanelOpen, sidebarWidth, rightPanelWidth]);
 
   const [contextMenu, setContextMenu] = useState<{
     x: number;
@@ -469,8 +498,14 @@ function RootLayout() {
             <ResizeHandle
               label={t("common.sidebarWidth")}
               value={sidebarWidth}
-              min={220}
-              max={480}
+              min={SIDEBAR_MIN}
+              max={railMaxWidth(
+                viewportWidth,
+                rightPanelOpen ? rightPanelWidth : 0,
+                SIDEBAR_MAX,
+                SIDEBAR_MIN,
+                RAIL_GUTTERS,
+              )}
               side="right"
               onResize={setSidebarWidth}
               onCommit={(w) => setSidebarWidth(w, true)}
@@ -495,8 +530,14 @@ function RootLayout() {
             <ResizeHandle
               label={t("common.rightPanelWidth")}
               value={rightPanelWidth}
-              min={300}
-              max={720}
+              min={RIGHT_PANEL_MIN}
+              max={railMaxWidth(
+                viewportWidth,
+                sidebarOpen ? sidebarWidth : 0,
+                RIGHT_PANEL_MAX,
+                RIGHT_PANEL_MIN,
+                RAIL_GUTTERS,
+              )}
               side="left"
               onResize={setRightPanelWidth}
               onCommit={(w) => setRightPanelWidth(w, true)}
@@ -507,7 +548,9 @@ function RootLayout() {
             aria-hidden={!rightPanelOpen || onboarding}
             className={`shrink-0 overflow-hidden ${
               resizing ? "" : "transition-[width] duration-200 ease-out"
-            } ${rightPanelOpen && !onboarding ? "" : "pointer-events-none"}`}
+            } ${rightPanelOpen && !onboarding ? "" : "pointer-events-none"} ${
+              onboarding ? "" : "pt-12"
+            }`}
             style={{ width: rightPanelOpen && !onboarding ? rightPanelWidth : 0 }}
           >
             <RightPanel width={rightPanelWidth} />

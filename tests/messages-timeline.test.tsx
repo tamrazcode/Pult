@@ -158,6 +158,52 @@ describe("MessagesTimeline", () => {
     expect(screen.getByText("third answer")).toBeInTheDocument();
   });
 
+  it("keeps the latest plan visible when a new run starts and replaces it on update", () => {
+    useRunsStore.setState({
+      runsByThread: { th: [run("r1", "finished", 0)] },
+      viewsByRun: {
+        r1: {
+          items: [],
+          streaming: false,
+          stopReason: "end_turn",
+          plan: [
+            { content: "Inspect layout", status: "completed" },
+            { content: "Move header", status: "in_progress" },
+          ],
+        },
+      },
+    });
+
+    render(<MessagesTimeline threadId="th" />);
+    expect(screen.getByText("Inspect layout")).toBeInTheDocument();
+
+    act(() => {
+      useRunsStore.getState().registerRun(run("r2", "running", 1));
+    });
+    expect(screen.getByText("Inspect layout")).toBeInTheDocument();
+
+    act(() => {
+      useRunsStore.getState().receiveRunEvent("r2", {
+        id: "r2-plan",
+        runId: "r2",
+        seq: 0,
+        ts: 0,
+        kind: "plan",
+        payload: {
+          entries: [
+            { content: "Inspect layout", status: "completed" },
+            { content: "Move header", status: "completed" },
+            { content: "Verify build", status: "in_progress" },
+          ],
+        },
+      });
+    });
+
+    expect(screen.getByText("Move header")).toBeInTheDocument();
+    expect(screen.getByText("Verify build")).toBeInTheDocument();
+    expect(screen.getByText("2/3")).toBeInTheDocument();
+  });
+
   it("keeps an image attachment token as a link in the sent bubble", () => {
     useRunsStore.setState({
       runsByThread: { th: [run("r1", "finished", 0)] },

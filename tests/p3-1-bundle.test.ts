@@ -18,7 +18,7 @@ type RollupOutputAsset = {
 };
 
 describe("P3-1 bundle size optimizations", () => {
-  it("excludes xterm from entry chunk, strips non-woff2 KaTeX fonts, and compresses new-thread-bg", async () => {
+  it("excludes xterm from the entry chunk and strips non-woff2 KaTeX fonts", async () => {
     const warnings: string[] = [];
     const result = await build({
       configFile: path.resolve(process.cwd(), "vite.config.ts"),
@@ -57,13 +57,8 @@ describe("P3-1 bundle size optimizations", () => {
       katexAssets.filter((a) => a.fileName.endsWith(".woff") || a.fileName.endsWith(".ttf")),
     ).toHaveLength(0);
 
-    const bgAssets = assets.filter((a) => /new-thread-bg/i.test(a.fileName));
-    expect(bgAssets).toHaveLength(1);
-    const bg = bgAssets[0]!;
-    expect(bg.fileName).toMatch(/\.(webp|avif)$/i);
-    const bgBytes =
-      typeof bg.source === "string" ? Buffer.byteLength(bg.source) : bg.source.byteLength;
-    expect(bgBytes).toBeLessThanOrEqual(200 * 1024);
+    // The new-thread artwork was removed; it must not ship again.
+    expect(assets.filter((a) => /new-thread-bg/i.test(a.fileName))).toHaveLength(0);
 
     expect(warnings.filter((w) => w === "INEFFECTIVE_DYNAMIC_IMPORT")).toHaveLength(0);
   }, 60_000);

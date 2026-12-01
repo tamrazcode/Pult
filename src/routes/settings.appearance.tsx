@@ -1,25 +1,23 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { Check } from "lucide-react";
 import { useSettingsStore } from "../stores/settings";
-import { ACCENT_STOPS, THEMES } from "../lib/theme";
+import { THEMES } from "../lib/theme";
 import { useT } from "../lib/i18n";
 
 export const Route = createFileRoute("/settings/appearance")({ component: AppearanceSettings });
 
-/** Theme cards + accent hue picker (§6.6). Every choice applies live. */
+/** Theme cards (§6.6). Every choice applies live. */
 function AppearanceSettings() {
   const t = useT();
   const theme = useSettingsStore((s) => s.theme);
-  const accentHue = useSettingsStore((s) => s.accentHue);
   const setTheme = useSettingsStore((s) => s.setTheme);
-  const setAccentHue = useSettingsStore((s) => s.setAccentHue);
   const glassOpacity = useSettingsStore((s) => s.glassOpacity);
   const setGlassOpacity = useSettingsStore((s) => s.setGlassOpacity);
   const timeFormat = useSettingsStore((s) => s.timeFormat);
   const setTimeFormat = useSettingsStore((s) => s.setTimeFormat);
 
   return (
-    <div className="mx-auto max-w-2xl">
+    <div className="appearance-page mx-auto max-w-2xl">
       <h2 className="text-lg font-medium text-text-primary">{t("settings.appearance.title")}</h2>
       <p className="mt-1 text-sm text-text-tertiary">{t("settings.appearance.subtitle")}</p>
 
@@ -27,7 +25,7 @@ function AppearanceSettings() {
         {t("settings.appearance.theme")}
       </h2>
       <div
-        className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4"
+        className="appearance-themes mt-2 gap-2"
         role="radiogroup"
         aria-label={t("settings.appearance.theme")}
       >
@@ -88,42 +86,6 @@ function AppearanceSettings() {
           </button>
         ))}
       </div>
-
-      <h2 className="mt-6 text-xs font-semibold tracking-wider text-text-tertiary uppercase">
-        {t("settings.appearance.accentHeading")}
-      </h2>
-      <div
-        className="mt-2 flex flex-wrap gap-2"
-        role="radiogroup"
-        aria-label={t("settings.appearance.accentColor")}
-      >
-        {ACCENT_STOPS.map(({ labelKey, hue }) => (
-          <button
-            key={t(labelKey)}
-            role="radio"
-            aria-checked={accentHue === hue}
-            title={t(labelKey)}
-            onClick={() => setAccentHue(hue)}
-            className={`flex h-8 w-8 items-center justify-center rounded-full border-2 transition ${
-              accentHue === hue
-                ? "border-text-primary"
-                : "border-transparent hover:border-border-strong"
-            }`}
-            style={{
-              background:
-                hue === null
-                  ? "var(--accent)"
-                  : `hsl(${hue} 72% ${hue >= 40 && hue <= 100 ? 42 : 57}%)`,
-            }}
-          >
-            {accentHue === hue && (
-              <Check size={13} style={{ color: "var(--accent-fg)" }} aria-hidden />
-            )}
-            {accentHue !== hue && <span className="sr-only">{t(labelKey)}</span>}
-          </button>
-        ))}
-      </div>
-      <p className="mt-2 text-xs text-text-tertiary">{t("settings.appearance.stockBlueHint")}</p>
 
       <h2 className="mt-6 text-xs font-semibold tracking-wider text-text-tertiary uppercase">
         {t("settings.appearance.glassHeading")}

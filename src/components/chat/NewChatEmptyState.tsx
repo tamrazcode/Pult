@@ -5,7 +5,6 @@ import { LivingAscii } from "./LivingAscii";
 import { useProjectsStore } from "../../stores/projects";
 import { useT } from "../../lib/i18n";
 import { useUiStore } from "../../stores/ui";
-import newThreadBackground from "../../assets/new-thread-bg.webp";
 
 /** First-run screen: live ASCII field, prompt, and the composer. */
 export function NewChatEmptyState() {
@@ -20,15 +19,6 @@ export function NewChatEmptyState() {
   const onlyMock = enabled.length > 0 && enabled.every((i) => i.driver === "mock");
   return (
     <FileDropZone className="relative flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto">
-      <div
-        aria-hidden
-        className="pointer-events-none absolute inset-0 bg-cover bg-center opacity-60"
-        style={{ backgroundImage: `url(${newThreadBackground})` }}
-      />
-      <div
-        aria-hidden
-        className="pointer-events-none absolute inset-0 bg-gradient-to-b from-canvas/80 via-canvas/10 to-canvas/85"
-      />
       <div className="absolute inset-0 opacity-40">
         <LivingAscii />
       </div>

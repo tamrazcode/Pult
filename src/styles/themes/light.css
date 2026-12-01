@@ -17,9 +17,9 @@
   --text-primary: #0a0a0a;
   --text-secondary: #525252;
   --text-tertiary: #6b6b6b;
-  --accent: #346bf1; /* user-configurable hue; T3 Code stock blue */
-  --accent-hover: #3061d9;
-  --accent-fg: #ffffff;
+  --accent: hsl(90 72% 42%); /* fixed bright lime */
+  --accent-hover: hsl(90 72% 36%);
+  --accent-fg: #0d0d0f;
   --success: #047857;
   --warning: #b45309;
   --danger: #d33139;

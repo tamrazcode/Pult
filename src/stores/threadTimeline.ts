@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { useShallow } from "zustand/react/shallow";
-import type { Run } from "../lib/types";
+import type { PlanEntry, Run } from "../lib/types";
 import { activeRunForThread, useRunsStore } from "./runs";
 import type { ChatItem, RunView } from "./runs";
 
@@ -82,14 +82,30 @@ export function threadTimelineItems(
   return rows;
 }
 
+/** Latest plan published anywhere in the thread; a new run must not hide it. */
+export function latestThreadPlan(
+  runs: Run[] | undefined,
+  views: Record<string, RunView>,
+): PlanEntry[] | undefined {
+  if (!runs || runs.length === 0) return undefined;
+  let latest: Run | undefined;
+  for (const run of runs) {
+    if ((views[run.id]?.plan?.length ?? 0) === 0) continue;
+    if (!latest || run.idx > latest.idx) latest = run;
+  }
+  return latest ? views[latest.id]?.plan : undefined;
+}
+
 export interface ThreadTimeline {
   runs: Run[] | undefined;
   /** Views of this thread's runs, keyed by run id (ticks and banners). */
   views: Record<string, RunView>;
   entries: TimelineRow[];
   activeRun: Run | undefined;
-  /** View of the active run: plan, approval, crash and streaming banners. */
+  /** View of the active run: approval, crash and streaming banners. */
   view: RunView | undefined;
+  /** Latest plan across the whole thread, so later runs keep showing it. */
+  plan: PlanEntry[] | undefined;
 }
 
 const NO_VIEW_REFS: Array<RunView | undefined> = [];
@@ -122,11 +138,13 @@ export function useThreadTimeline(threadId: string | undefined): ThreadTimeline 
     [runs, views],
   );
   const activeRun = activeRunForThread(runs);
+  const plan = useMemo(() => latestThreadPlan(runs, views), [runs, views]);
   return {
     runs,
     views,
     entries,
     activeRun,
     view: activeRun ? views[activeRun.id] : undefined,
+    plan,
   };
 }

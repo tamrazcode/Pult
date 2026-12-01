@@ -191,17 +191,6 @@
     background: color-mix(in oklab, var(--text-primary) 18%, transparent);
   }
 
-  /* T3 Code's faint fractal-noise grain: subtle brightening over true black. */
-  body::after {
-    content: "";
-    position: fixed;
-    inset: 0;
-    z-index: 40;
-    pointer-events: none;
-    opacity: 0.035;
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='256' height='256'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
-  }
-
   :where(button, a, input, textarea, select, [tabindex]):focus-visible {
     outline: 1px solid var(--border-strong);
     outline-offset: 1px;
@@ -231,6 +220,23 @@
 [data-theme="light"] img[data-provider-logo="grok"],
 [data-theme="light"] img[data-provider-logo="pi"] {
   filter: invert(1);
+}
+
+/* Appearance theme cards follow the settings pane width, not the window:
+   four across when the pane has room, two when a rail squeezes it. */
+.appearance-page {
+  container-type: inline-size;
+}
+
+.appearance-themes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+@container (min-width: 560px) {
+  .appearance-themes {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
 }
 
 /* Long user messages fade to transparent instead of a hard cut. */

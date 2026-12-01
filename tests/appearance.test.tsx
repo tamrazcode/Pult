@@ -32,7 +32,7 @@ describe("AppearanceSettings", () => {
     delete document.documentElement.dataset.theme;
     settingsGet.mockReset().mockResolvedValue(null);
     settingsSet.mockReset().mockResolvedValue(undefined);
-    useSettingsStore.setState({ theme: "dark", accentHue: null, glassOpacity: 100 });
+    useSettingsStore.setState({ theme: "dark", glassOpacity: 100 });
   });
 
   it("renders a scoped data-theme miniature preview on every theme card", () => {
