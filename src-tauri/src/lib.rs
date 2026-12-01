@@ -112,6 +112,18 @@ fn init_tracing() {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
+/// WebView2 inherits the host process AUMID; Windows Task Manager then groups
+/// the runtime's helper processes under Pult instead of "WebView2". Must run
+/// before `tauri::Builder` creates the webview.
+#[cfg(windows)]
+fn set_app_user_model_id() {
+    use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+    let id: Vec<u16> = "app.pult.desktop\0".encode_utf16().collect();
+    unsafe {
+        SetCurrentProcessExplicitAppUserModelID(id.as_ptr());
+    }
+}
+
 #[cfg(windows)]
 fn register_toast_app_id() {
     use std::os::windows::process::CommandExt;
@@ -265,6 +277,12 @@ pub fn run() {
         std::process::exit(code);
     }
     init_tracing();
+    #[cfg(windows)]
+    {
+        // Register the display name before the AUMID is queried by the shell.
+        register_toast_app_id();
+        set_app_user_model_id();
+    }
     tracing::info!("pult starting");
 
     let app = tauri::Builder::default()

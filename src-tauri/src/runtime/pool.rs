@@ -408,6 +408,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn owns_parked_session_checks_owner_ttl_and_liveness() {
+        let _env = env_lock();
+        let pool = IdlePool::new();
+        let root = std::env::temp_dir().join("pult-pool-owns");
+        let sig = mock_sig();
+
+        // No parked entry: nothing proves the session was recycled.
+        assert!(pool.owns_parked_session("th-missing", "owner-any"));
+
+        let entry = spawn_idle_conn("th-owned", "mock", &root, &sig, Instant::now());
+        let owner = entry.owner_token.clone();
+        let conn = Arc::clone(&entry.conn);
+        pool.park("th-owned".to_string(), entry);
+        assert!(pool.owns_parked_session("th-owned", &owner));
+        assert!(!pool.owns_parked_session("th-owned", "owner-foreign"));
+
+        let stale_at = Instant::now()
+            .checked_sub(IDLE_TTL + Duration::from_secs(5))
+            .expect("system uptime must exceed IDLE_TTL for this test");
+        let stale = spawn_idle_conn("th-stale", "mock", &root, &sig, stale_at);
+        pool.lock().insert("th-stale".to_string(), stale);
+        assert!(!pool.owns_parked_session("th-stale", "owner-th-stale"));
+
+        conn.kill();
+        wait_dead(&conn).await;
+        assert!(!pool.owns_parked_session("th-owned", &owner));
+    }
+
+    #[tokio::test]
     async fn lru_eviction_keeps_six_and_kills_oldest() {
         let _env = env_lock();
         let pool = IdlePool::new();
