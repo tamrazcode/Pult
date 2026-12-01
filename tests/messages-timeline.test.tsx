@@ -218,6 +218,23 @@ describe("MessagesTimeline", () => {
     expect(screen.queryByText("Verify build")).toBeNull();
   });
 
+  it("reserves the measured composer height below the transcript", () => {
+    useRunsStore.setState({
+      runsByThread: { th: [run("r1", "finished", 0)] },
+      viewsByRun: {
+        r1: {
+          items: [{ type: "assistant", text: "last answer", streaming: false }],
+          streaming: false,
+          stopReason: "end_turn",
+        },
+      },
+    });
+
+    render(<MessagesTimeline threadId="th" composerOverlay composerClearance={280} />);
+
+    expect(document.querySelector("[data-chat-content]")).toHaveStyle({ paddingBottom: "304px" });
+  });
+
   it("keeps an image attachment token as a link in the sent bubble", () => {
     useRunsStore.setState({
       runsByThread: { th: [run("r1", "finished", 0)] },

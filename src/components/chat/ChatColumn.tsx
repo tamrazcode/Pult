@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef, useState } from "react";
 import { ChatHeader } from "./ChatHeader";
 import { ComposerActivity } from "./ComposerActivity";
 import { FleetStrip } from "./FleetStrip";
@@ -28,6 +29,19 @@ export function ChatColumn({ title, threadId }: { title?: string; threadId?: str
     ),
   );
   const runs = useRunsStore((s) => (threadId ? s.runsByThread[threadId] : undefined));
+  const overlayRef = useRef<HTMLDivElement>(null);
+  const [overlayHeight, setOverlayHeight] = useState(0);
+  // The glass composer floats over the transcript; its height grows with the
+  // queue, attachments and approvals, so the clear space must follow it.
+  useLayoutEffect(() => {
+    const el = overlayRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const measure = () => setOverlayHeight(el.getBoundingClientRect().height);
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    measure();
+    return () => observer.disconnect();
+  }, [threadId]);
   const activeRun = activeRunForThread(runs);
   const parentWorking = activeRun?.status === "running";
   const ambientKind = useRunsStore((s) => {
@@ -63,10 +77,14 @@ export function ChatColumn({ title, threadId }: { title?: string; threadId?: str
         {!isSubagent && <ComposerActivity kind={ambientKind} active={parentWorking} />}
         <div className="relative flex min-h-0 flex-1 flex-col">
           <FleetStrip threadId={threadId} />
-          <MessagesTimeline threadId={threadId} composerOverlay={!isSubagent} />
+          <MessagesTimeline
+            threadId={threadId}
+            composerOverlay={overlayHeight > 0}
+            composerClearance={overlayHeight}
+          />
           {projectWidgetOpen && !rightPanelOpen && <ProjectInfoWidget threadId={threadId} />}
         </div>
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20">
+        <div ref={overlayRef} className="pointer-events-none absolute inset-x-0 bottom-0 z-20">
           {elicitationHere && activeElicitation && (
             <div className="pointer-events-auto">
               <ElicitationModal

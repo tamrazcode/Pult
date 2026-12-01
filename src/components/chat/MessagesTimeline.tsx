@@ -84,11 +84,15 @@ export function computeUserClampHeight(viewportHeight: number): number {
 export function MessagesTimeline({
   threadId,
   composerOverlay = false,
+  composerClearance = 0,
 }: {
   threadId?: string;
   /** The frosted composer floats over the transcript; clear its height. */
   composerOverlay?: boolean;
+  /** Measured overlay height; the transcript keeps this much space below. */
+  composerClearance?: number;
 }) {
+  const clearance = composerOverlay ? Math.max(160, composerClearance + 24) : 0;
   const t = useT();
   const { runs, views, entries, activeRun, view, plan } = useThreadTimeline(threadId);
   const runId = activeRun?.id;
@@ -324,9 +328,9 @@ export function MessagesTimeline({
       <div className="relative flex min-h-0 flex-1">
         <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
           <div
-            className={`mx-auto flex w-full max-w-3xl flex-col gap-3 px-6 pt-6 ${
-              composerOverlay ? "pb-40" : "pb-7"
-            }`}
+            data-chat-content
+            className="mx-auto flex w-full max-w-3xl flex-col gap-3 px-6 pt-6 pb-7"
+            style={clearance > 0 ? { paddingBottom: clearance } : undefined}
           >
             {pendingUser && (
               <UserRow
@@ -412,9 +416,9 @@ export function MessagesTimeline({
       >
         <div
           ref={contentRef}
-          className={`mx-auto flex w-full max-w-3xl flex-col gap-3 px-6 pt-6 ${
-            composerOverlay ? "pb-40" : "pb-7"
-          }`}
+          data-chat-content
+          className="mx-auto flex w-full max-w-3xl flex-col gap-3 px-6 pt-6 pb-7"
+          style={clearance > 0 ? { paddingBottom: clearance } : undefined}
         >
           {hiddenCount > 0 && (
             <button
@@ -502,9 +506,8 @@ export function MessagesTimeline({
             const container = scrollRef.current;
             if (container) container.scrollTop = container.scrollHeight;
           }}
-          className={`absolute ${
-            composerOverlay ? "bottom-36" : "bottom-4"
-          } left-1/2 z-30 flex h-8 -translate-x-1/2 items-center gap-1.5 rounded-full border border-border-strong bg-surface-raised/95 px-3 text-xs text-text-secondary shadow-(--shadow-composer) transition hover:bg-surface-raised hover:text-text-primary`}
+          className="absolute bottom-4 left-1/2 z-30 flex h-8 -translate-x-1/2 items-center gap-1.5 rounded-full border border-border-strong bg-surface-raised/95 px-3 text-xs text-text-secondary shadow-(--shadow-composer) transition hover:bg-surface-raised hover:text-text-primary"
+          style={clearance > 0 ? { bottom: clearance } : undefined}
         >
           <ChevronDown size={13} /> {t("chat.scrollToEnd")}
         </button>
