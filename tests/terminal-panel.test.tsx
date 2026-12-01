@@ -80,6 +80,28 @@ describe("TerminalPanel", () => {
     expect(alert).toHaveTextContent("pty spawn failed");
   });
 
+  it("keeps an exit that arrived before the create response and a stale list", async () => {
+    const user = userEvent.setup();
+    let finishCreate!: (terminal: PtyInfo) => void;
+    terminalPtyCreate.mockReturnValueOnce(new Promise((resolve) => (finishCreate = resolve)));
+    render(<TerminalPanel threadId="t1" />);
+    await user.click(screen.getByRole("button", { name: /New terminal/i }));
+
+    const terminal: PtyInfo = {
+      terminalId: "pty-fast-exit",
+      threadId: "t1",
+      title: "Short command",
+      exit: null,
+    };
+    await act(async () => {
+      useTerminalsStore.getState().markExit(terminal.terminalId, 9);
+      finishCreate(terminal);
+    });
+    expect(useTerminalsStore.getState().byThread.t1[0]?.exit).toBe(9);
+    act(() => useTerminalsStore.getState().setList("t1", [terminal]));
+    expect(useTerminalsStore.getState().byThread.t1[0]?.exit).toBe(9);
+  });
+
   it("keeps the tab visible and shows an alert when terminalPtyKill rejects, then removes on success", async () => {
     const user = userEvent.setup();
     terminalPtyList.mockResolvedValueOnce([

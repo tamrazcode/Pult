@@ -81,6 +81,9 @@ impl TerminalRegistry {
     ) -> crate::drivers::acp::ClientReply {
         let mut cmd = Command::new(command);
         hide_console(&mut cmd);
+        // Unix: own process group so a stop takes grandchildren too.
+        #[cfg(unix)]
+        cmd.process_group(0);
         cmd.args(args)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -96,6 +99,11 @@ impl TerminalRegistry {
             Ok(child) => child,
             Err(e) => return term_error(format!("terminal spawn {command}: {e}")),
         };
+        // Best effort: the app-wide Job Object is what makes the tree die with
+        // Pult even on `process::exit` (Windows; a no-op elsewhere).
+        if let Some(pid) = child.id() {
+            crate::processes::job::adopt(pid);
+        }
 
         let cap = byte_cap.unwrap_or(DEFAULT_RING_BYTES).max(1024);
         let terminal_id = format!(
@@ -232,13 +240,14 @@ impl TerminalRegistry {
         .map_err(|e| RpcError::new(ERR_INTERNAL, e.to_string()))
     }
 
-    /// `terminal/kill` — terminate without releasing the entry.
+    /// `terminal/kill` — terminate the child and its process group without
+    /// releasing the entry.
     pub fn kill(&self, terminal_id: &str, owner_token: &str) -> crate::drivers::acp::ClientReply {
         let Some(state) = self.state_for(terminal_id, owner_token) else {
             return term_error(format!("unknown terminal: {terminal_id}"));
         };
         let mut guard = state.lock().expect("terminal lock");
-        let _ = guard.child.start_kill();
+        stop_child(&mut guard.child);
         Ok(serde_json::json!({}))
     }
 
@@ -248,18 +257,23 @@ impl TerminalRegistry {
         terminal_id: &str,
         owner_token: &str,
     ) -> crate::drivers::acp::ClientReply {
-        let mut guard = self.inner.lock().expect("terminal registry lock");
-        let owned = guard
-            .get(terminal_id)
-            .map(|state| state.lock().expect("terminal lock").owner_token == owner_token)
-            .unwrap_or(false);
-        if !owned {
-            return term_error(format!("unknown terminal: {terminal_id}"));
-        }
-        match guard.remove(terminal_id) {
+        let state = {
+            let mut registry = self.inner.lock().expect("terminal registry lock");
+            let owned = registry
+                .get(terminal_id)
+                .map(|state| state.lock().expect("terminal lock").owner_token == owner_token)
+                .unwrap_or(false);
+            if !owned {
+                return term_error(format!("unknown terminal: {terminal_id}"));
+            }
+            registry.remove(terminal_id)
+        };
+        match state {
             Some(state) => {
+                // Stop after the registry lock is released: the scoped kill
+                // spawns a helper and must not stall other terminals.
                 let mut entry = state.lock().expect("terminal lock");
-                let _ = entry.child.start_kill();
+                stop_child(&mut entry.child);
                 Ok(serde_json::json!({}))
             }
             None => term_error(format!("unknown terminal: {terminal_id}")),
@@ -268,19 +282,80 @@ impl TerminalRegistry {
 
     /// Drops every terminal owned by a connection (the agent is gone).
     pub fn release_owner(&self, owner_token: &str) {
-        let mut guard = self.inner.lock().expect("terminal registry lock");
-        let ids: Vec<String> = guard
-            .iter()
-            .filter(|(_, state)| state.lock().expect("terminal lock").owner_token == owner_token)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in ids {
-            if let Some(state) = guard.remove(&id) {
-                let mut entry = state.lock().expect("terminal lock");
-                let _ = entry.child.start_kill();
-            }
+        let states: Vec<SharedState> = {
+            let mut registry = self.inner.lock().expect("terminal registry lock");
+            let ids: Vec<String> = registry
+                .iter()
+                .filter(|(_, state)| {
+                    state.lock().expect("terminal lock").owner_token == owner_token
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| registry.remove(&id))
+                .collect()
+        };
+        for state in states {
+            let mut entry = state.lock().expect("terminal lock");
+            stop_child(&mut entry.child);
         }
     }
+
+    /// App exit lane: drain the registry first, signal every leftover child,
+    /// then wait once for the whole batch. No registry lock is held across a
+    /// wait, and a second call is a no-op on the emptied registry.
+    pub async fn shutdown(&self) {
+        let states: Vec<SharedState> = {
+            let mut registry = self.inner.lock().expect("terminal registry lock");
+            registry.drain().map(|(_, state)| state).collect()
+        };
+        for state in &states {
+            let mut entry = state.lock().expect("terminal lock");
+            stop_child(&mut entry.child);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        for state in &states {
+            wait_reaped(state, deadline).await;
+        }
+    }
+}
+
+/// Windows relies on the Job Object for the tree and only signals the owned
+/// root. Unix signals its process group first, synchronously: callers hold the
+/// state lock, so the root cannot be reaped (and its PID reused) before the
+/// signal lands.
+fn stop_child(child: &mut Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        kill_group(pid);
+    }
+    let _ = child.start_kill();
+}
+
+/// Shared-deadline reap wait; the state lock is dropped around every sleep so
+/// output pumps and callers never queue behind the exit lane.
+async fn wait_reaped(state: &SharedState, deadline: std::time::Instant) {
+    loop {
+        let reaped = {
+            let mut entry = state.lock().expect("terminal lock");
+            poll_exit(&mut entry).is_some()
+        };
+        if reaped || std::time::Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Negative PID targets the group created by `process_group(0)`.
+#[cfg(unix)]
+fn kill_group(pid: u32) {
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pid}")])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
 }
 
 /// Records the child's exit once, without ever holding the lock across an
@@ -355,6 +430,40 @@ mod tests {
         truncate_to_cap(&mut state);
         assert!(!state.truncated);
         assert_eq!(state.buffer, b"hello");
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn created_terminal_is_owned_by_the_windows_job() {
+        let registry = TerminalRegistry::default();
+        let owner = registry.new_owner_token();
+        let created = registry
+            .create(
+                &owner,
+                "powershell.exe",
+                &[
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-Command".into(),
+                    "Start-Sleep -Seconds 10".into(),
+                ],
+                None,
+                &[],
+                None,
+            )
+            .expect("terminal created");
+        let id = created["terminalId"].as_str().unwrap();
+        let pid = registry
+            .state_for(id, &owner)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .child
+            .id()
+            .expect("live child pid");
+        let member = crate::processes::job::is_member(pid);
+        registry.release(id, &owner).expect("release terminal");
+        assert!(member, "terminal child must belong to Pult's Job Object");
     }
 
     #[tokio::test]

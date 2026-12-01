@@ -182,8 +182,8 @@ export async function ensureRunEventSubscriptions(): Promise<void> {
   const offPtyOutput = await onPtyOutput((payload) => {
     useTerminalsStore.getState().pushChunk(payload);
   });
-  const offPtyExit = await onPtyExit(({ terminalId, exitCode }) => {
-    useTerminalsStore.getState().markExit(terminalId, exitCode);
+  const offPtyExit = await onPtyExit(({ terminalId, threadId, exitCode }) => {
+    useTerminalsStore.getState().markExit(terminalId, exitCode, threadId);
   });
   unlisten = [
     offRun,

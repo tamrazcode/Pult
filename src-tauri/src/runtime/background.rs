@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,6 +25,8 @@ pub const MAX_CONCURRENT_PER_THREAD: usize = 2;
 pub const MAX_CONCURRENT_GLOBAL: usize = 32;
 const MAX_HISTORY_PER_THREAD: usize = 16;
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// App exit waits at most this long for every cancelled monitor together.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(4);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -141,6 +143,9 @@ pub struct FinishedJob {
 pub struct BackgroundJobs {
     jobs: Mutex<HashMap<String, BackgroundJob>>,
     seq: AtomicU64,
+    /// Set before cancellation; a monitor that ends while the app exits must
+    /// not wake a parent that is already going away.
+    shutting_down: AtomicBool,
 }
 
 impl BackgroundJobs {
@@ -160,6 +165,11 @@ impl BackgroundJobs {
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         {
             let mut jobs = self.jobs.lock().expect("bg jobs lock poisoned");
+            // Checked under the same lock as `begin_shutdown`: once shutdown
+            // wins, no new shell can start behind the cleanup.
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return Err("bg.shutting_down: Pult is shutting down".to_string());
+            }
             let per_thread = jobs
                 .values()
                 .filter(|job| job.thread_id == spec.thread_id && job.status == Status::Running)
@@ -263,7 +273,7 @@ impl BackgroundJobs {
                 crate::processes::unregister_process(pid);
             }
             let _ = done_tx.send(());
-            if outcome.wakes_thread() {
+            if outcome.wakes_thread() && !jobs.shutting_down.load(Ordering::SeqCst) {
                 runtime.orchestrator.wake_parent_if_idle(&thread_id);
             }
         });
@@ -343,6 +353,44 @@ impl BackgroundJobs {
             if let Some(cancel) = job.cancel_tx.take() {
                 let _ = cancel.send(StopReason::Cancel);
             }
+        }
+    }
+
+    /// Synchronous half of shutdown: refuse new jobs and stop every wake
+    /// before any waiter is polled. Holds the jobs lock so a monitor checking
+    /// the flag in its final update cannot miss it.
+    pub fn begin_shutdown(&self) {
+        let _jobs = self.jobs.lock().expect("bg jobs lock poisoned");
+        self.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    /// App exit: cancel every running job first, then wait for all monitors
+    /// under one shared deadline. A slow kill of one job cannot delay the
+    /// cancellation (or the wait) of the others.
+    pub async fn shutdown(&self) {
+        self.begin_shutdown();
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_WAIT;
+        let waits = {
+            let now = now_millis();
+            let mut jobs = self.jobs.lock().expect("bg jobs lock poisoned");
+            let mut waits = Vec::new();
+            for job in jobs.values_mut() {
+                if job.status == Status::Running {
+                    job.status = Status::Cancelled;
+                    job.finished_at = Some(now);
+                    job.notified_at = Some(now);
+                    if let Some(cancel) = job.cancel_tx.take() {
+                        let _ = cancel.send(StopReason::Cancel);
+                    }
+                }
+                if let Some(done) = job.done_rx.take() {
+                    waits.push(done);
+                }
+            }
+            waits
+        };
+        for wait in waits {
+            let _ = tokio::time::timeout_at(deadline, wait).await;
         }
     }
 

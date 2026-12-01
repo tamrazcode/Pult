@@ -164,7 +164,7 @@
 
 ### Фаза P2 — Процессы, рантайм, декомпозиция монолитов и UX-баги
 
-- [ ] **P2-1. Утечки процессов, ConPTY-хендлов и всплывающие консольные окна `taskkill`**
+- [x] **P2-1. Утечки процессов, ConPTY-хендлов и всплывающие консольные окна `taskkill`**
   - **Где:** [src-tauri/src/runtime/terminals.rs](../src-tauri/src/runtime/terminals.rs) (`L73-99`, `L235-284`), [src-tauri/src/runtime/ptys.rs](../src-tauri/src/runtime/ptys.rs) (`L190-265`), [src-tauri/src/mcp/stdio.rs](../src-tauri/src/mcp/stdio.rs) (`L58`, `L195-201`), [src-tauri/src/lib.rs](../src-tauri/src/lib.rs) (`L487-491`).
   - **Решение:** Подключать `TerminalRegistry` к Windows Job Object (и `process_group` на Unix); удалять завершившиеся сессии из `PtyRegistry.inner` и ограничить канал вывода PTY (`mpsc::channel`); добавить `CREATE_NO_WINDOW` и `toolchain::spawn_path` в `mcp/stdio.rs`; гасить `terminals`, `ptys`, `bg` и `gateway` в `RunEvent::Exit`.
 

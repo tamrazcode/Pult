@@ -18,6 +18,9 @@ use super::transport::{await_reply, LogRing, McpTransport, PendingRequests, Tran
 
 const STDERR_LIMIT: usize = 256 * 1024;
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 pub struct StdioConfig {
     pub command: String,
     pub args: Vec<String>,
@@ -56,15 +59,18 @@ impl StdioTransport {
             cmd.current_dir(cwd);
         }
         cmd.envs(&config.env);
+        // Same PATH contract as runtime spawns: Pult's npm prefix and portable
+        // Node ahead of whatever PATH the server config provides.
+        if let Some(path) = crate::toolchain::spawn_path(config.env.get("PATH").map(String::as_str))
+        {
+            cmd.env("PATH", path);
+        }
         // Pult's own bearer tokens must never reach a user-supplied process.
         cmd.env_remove("PULT_MCP_TOKEN")
             .env_remove("PULT_MCP_URL")
             .env_remove("PULT_MCP_STDIO_BIN");
         #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+        cmd.creation_flags(CREATE_NO_WINDOW);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to start `{command}`: {e}"))?;
@@ -192,13 +198,13 @@ impl McpTransport for StdioTransport {
                 #[cfg(windows)]
                 {
                     if let Some(pid) = child.id() {
-                        let _ = Command::new("taskkill")
-                            .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        let mut kill = Command::new("taskkill");
+                        kill.args(["/PID", &pid.to_string(), "/T", "/F"])
                             .stdin(Stdio::null())
                             .stdout(Stdio::null())
                             .stderr(Stdio::null())
-                            .status()
-                            .await;
+                            .creation_flags(CREATE_NO_WINDOW);
+                        let _ = kill.status().await;
                     }
                 }
                 if let Some(pid) = child.id() {
@@ -276,6 +282,8 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
   } elseif ($msg.method -eq 'tools/call') {
     $text = [string]$msg.params.arguments.text
     $reply = @{ jsonrpc='2.0'; id=$msg.id; result=@{ content=@(@{ type='text'; text=$text }); isError=$false } }
+  } elseif ($msg.method -eq 'fixture/path') {
+    $reply = @{ jsonrpc='2.0'; id=$msg.id; result=@{ path=$env:PATH } }
   } else {
     $reply = @{ jsonrpc='2.0'; id=$msg.id; error=@{ code=-32601; message='method not found' } }
   }
@@ -301,6 +309,54 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             timeout: Duration::from_secs(20),
             label: "mock".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn stdio_prepends_toolchain_to_the_configured_path() {
+        const SUBTEST: &str = "PULT_TEST_STDIO_ISOLATED_PATH";
+        const BASE: &str = r"C:\pult-test-stdio-bin";
+        if std::env::var_os(SUBTEST).is_some() {
+            let mut config = mock_config();
+            config.env.insert("PATH".into(), BASE.into());
+            let transport = StdioTransport::spawn(config).unwrap();
+            let reply = transport
+                .request(json!({"jsonrpc":"2.0", "id":1, "method":"fixture/path"}))
+                .await
+                .unwrap();
+            let path = reply["result"]["path"].as_str().unwrap();
+            let directories: Vec<_> = std::env::split_paths(path).collect();
+            transport.close().await.unwrap();
+            assert_eq!(
+                directories,
+                [crate::toolchain::npm_bin_dir().unwrap(), BASE.into()]
+            );
+            return;
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "pult-test-stdio-path-{}-{}",
+            std::process::id(),
+            crate::events::now_millis()
+        ));
+        std::fs::create_dir_all(root.join("pult").join("npm")).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mcp::stdio::tests::stdio_prepends_toolchain_to_the_configured_path",
+            ])
+            .env(SUBTEST, "1")
+            .env("LOCALAPPDATA", &root)
+            .creation_flags(0x0800_0000)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
 
     #[tokio::test]

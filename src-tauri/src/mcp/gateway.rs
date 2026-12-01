@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,9 @@ use crate::mcp::transport::{McpTransport, TransportFuture};
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const PROTOCOL_VERSION: &str = "2025-06-18";
+/// Shared bound for closing every cached upstream client.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const CLOSED_ERROR: &str = "MCP gateway is shutting down";
 
 /// Per-server tool policy enforced by the gateway itself, so an upstream or an
 /// agent cannot bypass it.
@@ -136,6 +140,11 @@ pub struct McpGateway {
     /// its epoch so a replacement transport never inherits it.
     initialized: AsyncMutex<Initialized>,
     initialize_lock: AsyncMutex<()>,
+    /// Set before the listener stops: an accepted or racing call must not
+    /// publish a client or a token after this flips.
+    closed: AtomicBool,
+    /// Accept loop task; aborted by `shutdown` to drop the listener.
+    accept: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 /// Per-server counters shown in Diagnostics.
@@ -164,9 +173,11 @@ impl McpGateway {
             generations: AsyncMutex::new(HashMap::new()),
             initialized: AsyncMutex::new(HashMap::new()),
             initialize_lock: AsyncMutex::new(()),
+            closed: AtomicBool::new(false),
+            accept: Mutex::new(None),
         });
         let serving = Arc::clone(&gateway);
-        tokio::spawn(async move {
+        let accept = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
@@ -177,6 +188,10 @@ impl McpGateway {
                 });
             }
         });
+        *gateway
+            .accept
+            .lock()
+            .expect("gateway accept lock poisoned") = Some(accept);
         Ok(gateway)
     }
 
@@ -186,6 +201,10 @@ impl McpGateway {
 
     pub fn tokens(&self) -> Arc<GatewayTokens> {
         Arc::clone(&self.tokens)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
 
     /// Issues a fresh bearer token for one agent session.
@@ -198,10 +217,63 @@ impl McpGateway {
         owner: Option<&str>,
         server_id: &str,
     ) -> Result<GatewayEndpoint, String> {
+        if self.is_closed() {
+            return Err(CLOSED_ERROR.to_string());
+        }
+        let token = self.tokens.issue_for(owner, server_id)?;
+        // A close that raced the issuance already revoked its tokens; do not
+        // hand the caller a bearer that can never work.
+        if self.is_closed() {
+            self.tokens.revoke(&token);
+            return Err(CLOSED_ERROR.to_string());
+        }
         Ok(GatewayEndpoint {
             url: format!("{}/{}", self.url, server_id),
-            token: self.tokens.issue_for(owner, server_id)?,
+            token,
         })
+    }
+
+    /// Marks the gateway closed before the drain starts: new tokens, connects
+    /// and accepted requests are refused from here on.
+    pub fn begin_shutdown(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
+    /// App exit: stop the listener, revoke every token, then drain and close
+    /// the cached upstream clients. `closed` is set first, so no publication
+    /// can land after the drain.
+    pub async fn shutdown(&self) {
+        self.begin_shutdown();
+        let accept = self
+            .accept
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(accept) = accept {
+            accept.abort();
+            let _ = accept.await;
+        }
+        self.tokens.revoke_all();
+        self.close_all_clients().await;
+    }
+
+    /// Each client's `close` is started together under one shared bound; a
+    /// hung transport cannot keep the rest unclosed or stall app exit.
+    async fn close_all_clients(&self) {
+        let clients: Vec<Arc<dyn McpTransport>> = self
+            .clients
+            .lock()
+            .await
+            .drain()
+            .map(|(_, client)| client)
+            .collect();
+        self.initialized.lock().await.clear();
+        let closes = clients
+            .into_iter()
+            .map(|client| async move {
+                let _ = client.close().await;
+            });
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, futures::future::join_all(closes)).await;
     }
 
     /// Drops the cached upstream connection and every token for the server.
@@ -259,12 +331,26 @@ impl McpGateway {
     }
 
     async fn client(&self, server_id: &str) -> Result<Arc<dyn McpTransport>, String> {
+        if self.is_closed() {
+            return Err(CLOSED_ERROR.to_string());
+        }
         if let Some(client) = self.clients.lock().await.get(server_id).cloned() {
             return Ok(client);
         }
         let generation = self.generation(server_id).await;
         let client = self.connector.connect(server_id).await?;
+        // The gateway may have closed while the connector was starting the
+        // upstream: close the racing transport instead of publishing it.
+        if self.is_closed() {
+            let _ = client.close().await;
+            return Err(CLOSED_ERROR.to_string());
+        }
         let mut clients = self.clients.lock().await;
+        if self.is_closed() {
+            drop(clients);
+            let _ = client.close().await;
+            return Err(CLOSED_ERROR.to_string());
+        }
         if self.generation(server_id).await != generation {
             drop(clients);
             let _ = client.close().await;
@@ -288,6 +374,9 @@ impl McpGateway {
         server_id: &str,
     ) -> Result<(Arc<dyn McpTransport>, Value), String> {
         let _serial = self.initialize_lock.lock().await;
+        if self.is_closed() {
+            return Err(CLOSED_ERROR.to_string());
+        }
         // Capture the generation before touching the client cache: a close
         // between these steps must not let an old client adopt the new state.
         let generation = self.generation(server_id).await;
@@ -326,10 +415,16 @@ impl McpGateway {
         client
             .notify(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
             .await?;
-        // Hold `initialized` across the check and the insert: `close_server`
-        // bumps the generation, then clears this map, so it either waits for
-        // this insert or invalidates it afterwards.
+        // Hold `initialized` across the closed check and the insert: shutdown
+        // marks closed before draining, so a racing initialize sees it here
+        // and cannot republish evicted state. `close_server` still relies on
+        // the generation check below.
         let mut initialized = self.initialized.lock().await;
+        if self.is_closed() {
+            drop(initialized);
+            self.evict_client_if_same(server_id, &client).await;
+            return Err(CLOSED_ERROR.to_string());
+        }
         let current = self.clients.lock().await.get(server_id).cloned();
         let same_client = current
             .as_ref()
@@ -410,6 +505,9 @@ async fn serve(mut stream: TcpStream, gateway: Arc<McpGateway>) -> io::Result<()
     if authorized.as_deref() != Some(server_id) {
         return respond(&mut stream, 401, "text/plain", b"unauthorized").await;
     }
+    if gateway.is_closed() {
+        return respond(&mut stream, 503, "text/plain", b"gateway shutting down").await;
+    }
 
     let Ok(payload) = serde_json::from_slice::<Value>(&request.body) else {
         return respond_json(
@@ -444,6 +542,13 @@ async fn serve(mut stream: TcpStream, gateway: Arc<McpGateway>) -> io::Result<()
 
 async fn handle_rpc(gateway: &Arc<McpGateway>, server_id: &str, request: Value) -> Option<Value> {
     let id = request.get("id").cloned();
+    if gateway.is_closed() {
+        // A close can land after `serve` admitted the request: never publish a
+        // client or an initialized result for it.
+        return id
+            .filter(|id| !id.is_null())
+            .map(|id| rpc_error(id, CLOSED_ERROR));
+    }
     let method = request
         .get("method")
         .and_then(Value::as_str)
@@ -541,6 +646,7 @@ mod tests {
 
     struct EchoTransport {
         initialized: Mutex<u32>,
+        closed: Mutex<u32>,
         epoch: std::sync::atomic::AtomicU64,
     }
 
@@ -548,6 +654,7 @@ mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 initialized: Mutex::new(0),
+                closed: Mutex::new(0),
                 epoch: std::sync::atomic::AtomicU64::new(0),
             })
         }
@@ -599,7 +706,10 @@ mod tests {
         }
 
         fn close(&self) -> TransportFuture<'_, ()> {
-            Box::pin(async { Ok(()) })
+            Box::pin(async {
+                *self.closed.lock().unwrap() += 1;
+                Ok(())
+            })
         }
     }
 
@@ -645,6 +755,38 @@ mod tests {
         .expect("gateway reply timeout")
         .unwrap();
         response
+    }
+
+    #[tokio::test]
+    async fn shutdown_revokes_tokens_closes_clients_and_stops_listening() {
+        let transport = EchoTransport::new();
+        let tokens = Arc::new(GatewayTokens::new());
+        let gateway = McpGateway::start(
+            Arc::new(EchoConnector {
+                transport: Arc::clone(&transport),
+                policy: GatewayPolicy {
+                    allow_tools: Vec::new(),
+                    deny_tools: Vec::new(),
+                },
+            }),
+            Arc::clone(&tokens),
+        )
+        .await
+        .unwrap();
+        let endpoint = gateway.endpoint("mcp-1").unwrap();
+        gateway.client("mcp-1").await.unwrap();
+        assert_eq!(tokens.resolve(&endpoint.token).as_deref(), Some("mcp-1"));
+
+        gateway.shutdown().await;
+        gateway.shutdown().await;
+
+        assert!(tokens.resolve(&endpoint.token).is_none());
+        assert!(gateway.endpoint("mcp-1").is_err());
+        assert!(gateway.client("mcp-1").await.is_err());
+        assert_eq!(*transport.closed.lock().unwrap(), 1);
+        assert!(TcpStream::connect(("127.0.0.1", gateway.port()))
+            .await
+            .is_err());
     }
 
     #[tokio::test]

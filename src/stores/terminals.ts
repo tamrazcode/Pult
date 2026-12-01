@@ -20,7 +20,7 @@ interface TerminalsState {
   backfill: Record<string, string[]>;
   pushChunk: (payload: PtyOutputPayload) => void;
   consumeBackfill: (terminalId: string) => string[];
-  markExit: (terminalId: string, exitCode: number | null) => void;
+  markExit: (terminalId: string, exitCode: number | null, threadId?: string) => void;
   setList: (threadId: string, list: PtyInfo[]) => void;
   addTerminal: (threadId: string, terminal: PtyTerminal) => void;
   removeTerminal: (threadId: string, terminalId: string) => void;
@@ -35,6 +35,21 @@ const dataListeners = new Map<string, Set<DataListener>>();
 
 /** One decoder per terminal: a UTF-8 codepoint can straddle two chunks. */
 const decoders = new Map<string, TextDecoder>();
+
+/**
+ * Exits that arrived before the create response did. Bounded so a terminal
+ * never surfaced by the backend cannot grow this without limit.
+ */
+const pendingExits = new Map<string, { threadId: string | null; exit: number }>();
+const MAX_PENDING_EXITS = 64;
+
+function setPendingExit(terminalId: string, exit: number, threadId: string | null) {
+  if (pendingExits.size >= MAX_PENDING_EXITS) {
+    const oldest = pendingExits.keys().next().value;
+    if (oldest !== undefined) pendingExits.delete(oldest);
+  }
+  pendingExits.set(terminalId, { threadId, exit });
+}
 
 function decodeChunk(terminalId: string, b64: string): string {
   let decoder = decoders.get(terminalId);
@@ -78,45 +93,77 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => ({
     return chunks;
   },
 
-  markExit: (terminalId, exitCode) =>
+  markExit: (terminalId, exitCode, threadId) => {
+    const exit = exitCode ?? -1;
+    // The exit event names its thread: only that list needs scanning.
+    const lists = threadId ? [get().byThread[threadId] ?? []] : Object.values(get().byThread);
+    const known = lists.some((list) => list.some((t) => t.terminalId === terminalId));
+    if (!known) {
+      // The create response may still be in flight: keep the exit for it.
+      setPendingExit(terminalId, exit, threadId ?? null);
+      return;
+    }
     set((s) => ({
       byThread: Object.fromEntries(
         Object.entries(s.byThread).map(([threadId, list]) => [
           threadId,
-          list.map((t) =>
-            t.terminalId === terminalId ? { ...t, exit: t.exit ?? exitCode ?? -1 } : t,
-          ),
+          list.map((t) => (t.terminalId === terminalId ? { ...t, exit: t.exit ?? exit } : t)),
         ]),
       ),
-    })),
+    }));
+  },
 
   setList: (threadId, list) =>
-    set((s) => ({
-      byThread: {
-        ...s.byThread,
-        [threadId]: list.map((t) => ({
-          terminalId: t.terminalId,
-          title: t.title,
-          exit: t.exit,
-        })),
-      },
-      activeByThread: s.activeByThread[threadId]
-        ? s.activeByThread
-        : { ...s.activeByThread, [threadId]: list[0]?.terminalId ?? null },
-    })),
+    set((s) => {
+      const knownExits = new Map((s.byThread[threadId] ?? []).map((t) => [t.terminalId, t.exit]));
+      return {
+        byThread: {
+          ...s.byThread,
+          [threadId]: list.map((t) => {
+            const pending = pendingExits.get(t.terminalId);
+            pendingExits.delete(t.terminalId);
+            return {
+              terminalId: t.terminalId,
+              title: t.title,
+              // A stale list reports null for a terminal we saw exit already.
+              exit: t.exit ?? knownExits.get(t.terminalId) ?? pending?.exit ?? null,
+            };
+          }),
+        },
+        activeByThread: s.activeByThread[threadId]
+          ? s.activeByThread
+          : { ...s.activeByThread, [threadId]: list[0]?.terminalId ?? null },
+      };
+    }),
 
-  addTerminal: (threadId, terminal) =>
-    set((s) => ({
-      byThread: {
-        ...s.byThread,
-        [threadId]: [...(s.byThread[threadId] ?? []), terminal],
-      },
-      activeByThread: { ...s.activeByThread, [threadId]: terminal.terminalId },
-    })),
+  addTerminal: (threadId, terminal) => {
+    const pending = pendingExits.get(terminal.terminalId);
+    pendingExits.delete(terminal.terminalId);
+    set((s) => {
+      const list = s.byThread[threadId] ?? [];
+      const existing = list.find((t) => t.terminalId === terminal.terminalId);
+      // A list may already hold this id (it arrived before the create
+      // response): replace it and keep the exit already observed for it.
+      const entry = {
+        ...terminal,
+        exit: terminal.exit ?? existing?.exit ?? pending?.exit ?? null,
+      };
+      return {
+        byThread: {
+          ...s.byThread,
+          [threadId]: existing
+            ? list.map((t) => (t.terminalId === entry.terminalId ? entry : t))
+            : [...list, entry],
+        },
+        activeByThread: { ...s.activeByThread, [threadId]: entry.terminalId },
+      };
+    });
+  },
 
   removeTerminal: (threadId, terminalId) =>
     set((s) => {
       decoders.delete(terminalId);
+      pendingExits.delete(terminalId);
       const list = (s.byThread[threadId] ?? []).filter((t) => t.terminalId !== terminalId);
       const active =
         s.activeByThread[threadId] === terminalId
@@ -156,7 +203,11 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => ({
       for (const terminal of terminals) {
         decoders.delete(terminal.terminalId);
         dataListeners.delete(terminal.terminalId);
+        pendingExits.delete(terminal.terminalId);
         delete backfill[terminal.terminalId];
+      }
+      for (const [terminalId, pending] of pendingExits) {
+        if (pending.threadId === threadId) pendingExits.delete(terminalId);
       }
       const { [threadId]: _list, ...byThread } = s.byThread;
       void _list;

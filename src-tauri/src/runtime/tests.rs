@@ -769,6 +769,38 @@ async fn cancelled_background_job_does_not_wake_the_thread() {
 }
 
 #[tokio::test]
+async fn background_shutdown_reaps_the_running_job_and_rejects_new_jobs() {
+    let _env = env_lock();
+    let (runtime, _sink) = mock_runtime();
+    let make_spec = || crate::runtime::background::JobSpec {
+        thread_id: "th-bg-shutdown".into(),
+        run_id: "run-bg-shutdown".into(),
+        label: "shutdown fixture".into(),
+        cmd: if cfg!(windows) {
+            "ping -n 30 127.0.0.1 > nul".into()
+        } else {
+            "sleep 30".into()
+        },
+        cwd: std::env::temp_dir(),
+        timeout_sec: 60,
+    };
+    let started = runtime.bg.start(&runtime, make_spec()).unwrap();
+    let pid = started["job"]["pid"].as_u64().unwrap() as u32;
+    let job_id = started["job"]["jobId"].as_str().unwrap();
+    assert!(crate::processes::global_registry().get(pid).is_some());
+
+    tokio::time::timeout(Duration::from_secs(8), runtime.bg.shutdown())
+        .await
+        .expect("background shutdown must finish");
+
+    assert!(crate::processes::global_registry().get(pid).is_none());
+    if let Some(job) = runtime.bg.snapshot("th-bg-shutdown", job_id) {
+        assert_eq!(job["status"], "cancelled");
+    }
+    assert!(runtime.bg.start(&runtime, make_spec()).is_err());
+}
+
+#[tokio::test]
 async fn a_pending_task_result_wakes_the_parent_after_restart() {
     let _env = env_lock();
     let store = Arc::new(Store::open_in_memory().unwrap());

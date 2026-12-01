@@ -39,6 +39,10 @@ const MAX_PERMISSION_LINEAGE_DEPTH: u8 = 8;
 /// successful capture so a long thread cannot grow its repo forever.
 const CHECKPOINT_REFS_PER_THREAD: usize = 32;
 
+/// Whole-app shutdown budget. Subsystem cleanups run together; a stuck
+/// terminal, PTY, background job or gateway must not keep the process alive.
+const SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(6);
+
 /// Event fan-out seam: the production sink is the Tauri app handle; tests
 /// record emissions in memory. Payloads are serialized once here. `notify`
 /// posts an OS notification when the window is unfocused (В§5.5); the focus
@@ -3995,6 +3999,39 @@ impl AgentRuntime {
         }
         tracing::info!(target: "pult::processes", agents = total, "shutdown: agent trees killed");
         total
+    }
+
+    /// App exit: stop subsystems that would otherwise outlive the process,
+    /// then keep the existing agent-tree kill. Both shutdown gates close
+    /// before any wait starts, agents stop creating new work, and the
+    /// remaining cleanups share one deadline so a slow kill cannot serialize
+    /// them. Tauri's exit path ends in `process::exit`, so these destructors
+    /// never run on their own.
+    pub async fn shutdown(&self) {
+        self.bg.begin_shutdown();
+        if let Some(gateway) = self.gateway.get() {
+            gateway.begin_shutdown();
+        }
+        self.shutdown_agents();
+        let (terminals, ptys) = {
+            let inner = self.inner.lock().expect("runtime lock poisoned");
+            (Arc::clone(&inner.terminals), Arc::clone(&inner.ptys))
+        };
+        let cleanup = async {
+            tokio::join!(
+                self.bg.shutdown(),
+                async {
+                    if let Some(gateway) = self.gateway.get() {
+                        gateway.shutdown().await;
+                    }
+                },
+                terminals.shutdown(),
+                ptys.shutdown(),
+            );
+        };
+        if tokio::time::timeout(SHUTDOWN_BUDGET, cleanup).await.is_err() {
+            tracing::warn!(target: "pult::runtime", "shutdown: subsystem cleanup hit the deadline");
+        }
     }
 
     /// Shared `session/new` for the result path: only -32000 flips the

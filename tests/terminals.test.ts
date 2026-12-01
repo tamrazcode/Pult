@@ -31,6 +31,17 @@ describe("terminals store", () => {
     expect(after).not.toBe(before);
   });
 
+  it("keeps a single exited terminal when the list arrives before the create response", () => {
+    const store = useTerminalsStore.getState();
+    const terminal = { terminalId: "t-early-exit", title: "shell", exit: null };
+    store.markExit(terminal.terminalId, 9, "th");
+    store.setList("th", [{ ...terminal, threadId: "th" }]);
+    store.addTerminal("th", terminal);
+
+    expect(useTerminalsStore.getState().byThread["th"]).toEqual([{ ...terminal, exit: 9 }]);
+    expect(useTerminalsStore.getState().activeByThread["th"]).toBe(terminal.terminalId);
+  });
+
   it("drops buffered output when a terminal is removed", () => {
     useTerminalsStore.getState().addTerminal("th", {
       terminalId: "t3",

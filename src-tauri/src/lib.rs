@@ -484,11 +484,12 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("pult: failed to build tauri application");
     app.run(|handle, event| {
-        // Destructors never run on this exit path, so the agents Pult spawned
-        // are killed here or they outlive the app as orphans.
+        // Destructors never run on this exit path, so every child Pult owns —
+        // agents, ACP terminals, PTYs, background shells and the MCP gateway —
+        // is stopped here or it outlives the app as an orphan.
         if matches!(event, tauri::RunEvent::Exit) {
             if let Some(runtime) = handle.try_state::<Arc<runtime::AgentRuntime>>() {
-                runtime.shutdown_agents();
+                tauri::async_runtime::block_on(runtime.shutdown());
             }
         }
     });
