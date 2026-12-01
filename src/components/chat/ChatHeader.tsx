@@ -4,6 +4,7 @@ import { useRouter } from "@tanstack/react-router";
 import { isTauri } from "../../lib/tauri";
 import { mcpActiveForThread } from "../../lib/ipc";
 import { useProjectsStore } from "../../stores/projects";
+import { useRunsStore } from "../../stores/runs";
 import { useThreadsStore } from "../../stores/threads";
 import { useUiStore } from "../../stores/ui";
 import { PanelToggleButtons, SidebarToggleButton, WindowControls } from "../layout/WindowChrome";
@@ -38,7 +39,11 @@ export function ChatHeader({ title, threadId }: { title?: string; threadId?: str
   const rememberedInstanceId = useUiStore((s) =>
     threadId ? s.instanceByThread[threadId] : undefined,
   );
-  const instanceId = rememberedInstanceId ?? selectedInstanceId;
+  const lastRunInstanceId = useRunsStore((s) => {
+    const runs = threadId ? s.runsByThread[threadId] : undefined;
+    return runs?.[runs.length - 1]?.instanceId;
+  });
+  const instanceId = rememberedInstanceId ?? lastRunInstanceId ?? selectedInstanceId;
   const [mcpCount, setMcpCount] = useState(0);
   useEffect(() => {
     if (!isTauri() || !threadId || !instanceId) {

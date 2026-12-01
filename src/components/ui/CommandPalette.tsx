@@ -49,15 +49,26 @@ export function CommandPalette({ open, onClose }: Props) {
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const result = q
-      ? commands.filter((c) =>
-          `${titleOf(c)} ${c.keywords ?? ""} ${t(COMMAND_SECTION_KEYS[c.section])}`
-            .toLowerCase()
-            .includes(q),
-        )
-      : commands;
     const order = Object.keys(COMMAND_SECTION_KEYS) as CommandSection[];
-    return [...result].sort((a, b) => order.indexOf(a.section) - order.indexOf(b.section));
+    const result = (
+      q
+        ? commands.filter((c) =>
+            `${titleOf(c)} ${c.keywords ?? ""} ${t(COMMAND_SECTION_KEYS[c.section])}`
+              .toLowerCase()
+              .includes(q),
+          )
+        : commands
+    )
+      .slice()
+      .sort((a, b) => order.indexOf(a.section) - order.indexOf(b.section));
+    // buildCommands returns every root thread; the palette shows a capped slice.
+    let shownThreads = 0;
+    return result.filter((c) => {
+      if (c.section !== "threads") return true;
+      if (shownThreads >= 20) return false;
+      shownThreads += 1;
+      return true;
+    });
   }, [commands, query, t, titleOf]);
 
   useEffect(() => {

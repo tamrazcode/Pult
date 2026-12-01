@@ -207,14 +207,18 @@ export const STATIC_COMMANDS: Command[] = [
  */
 export function buildCommands(
   ctx: CommandCtx,
-  threads: { id: string; title: string; status: string }[],
+  threads: { id: string; title: string; status: string; parentThreadId?: string | null }[],
 ): Command[] {
-  const threadCommands: Command[] = threads.slice(0, 12).map((t) => ({
-    id: `thread.open.${t.id}`,
-    title: t.title || translate("common.commands.untitledThread"),
-    section: "threads",
-    keywords: `open thread ${t.status}`,
-    run: () => ctx.navigate(`/thread/${t.id}`),
-  }));
+  // Subagent child threads are noise in the palette; list every root thread
+  // (the palette filters as the user types).
+  const threadCommands: Command[] = threads
+    .filter((t) => !t.parentThreadId)
+    .map((t) => ({
+      id: `thread.open.${t.id}`,
+      title: t.title || translate("common.commands.untitledThread"),
+      section: "threads",
+      keywords: `open thread ${t.status}`,
+      run: () => ctx.navigate(`/thread/${t.id}`),
+    }));
   return [...STATIC_COMMANDS, ...threadCommands];
 }

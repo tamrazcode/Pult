@@ -41,7 +41,11 @@ interface UiState {
   /** Floating project card in the chat; independent of the right panel. */
   projectWidgetOpen: boolean;
   instances: InstanceInfo[];
+  /** True once loadInstances succeeded; composer controls skip re-listing. */
+  instancesLoaded: boolean;
   selectedInstanceId: string | null;
+  /** Bumped only by an explicit user pick; drives the one-shot warmup. */
+  warmupGeneration: number;
   /** ⌘K command palette visibility (§6.7) — opened from hotkeys and buttons. */
   paletteOpen: boolean;
   /** Thread whose composer should take focus next (Branch, project script). */
@@ -81,6 +85,8 @@ interface UiState {
   setSidebarWidth: (width: number, persist?: boolean) => void;
   setRightPanelWidth: (width: number, persist?: boolean) => void;
   setSelectedInstanceId: (instanceId: string | null) => void;
+  /** Restores a remembered provider without triggering a warmup. */
+  restoreSelectedInstanceId: (instanceId: string | null) => void;
   /** Remember the selected provider per thread (restored when reopening). */
   instanceByThread: Record<string, string>;
   rememberInstance: (threadId: string, instanceId: string) => void;
@@ -169,7 +175,9 @@ export const useUiStore = create<UiState>((set) => ({
   rightPanelTab: "none",
   projectWidgetOpen: true,
   instances: [],
+  instancesLoaded: false,
   selectedInstanceId: null,
+  warmupGeneration: 0,
   instanceByThread: {},
   paletteOpen: false,
   composerFocusThreadId: null,
@@ -201,10 +209,30 @@ export const useUiStore = create<UiState>((set) => ({
       return {
         rightPanelOpen,
         sidebarOpen: rightPanelOpen && isNarrowViewport() ? false : s.sidebarOpen,
+        // One terminal surface at a time.
+        bottomTerminalOpen:
+          rightPanelOpen && s.rightPanelTab === "terminal" ? false : s.bottomTerminalOpen,
       };
     }),
-  toggleBottomTerminal: () => set((s) => ({ bottomTerminalOpen: !s.bottomTerminalOpen })),
-  setBottomTerminalOpen: (bottomTerminalOpen) => set({ bottomTerminalOpen }),
+  toggleBottomTerminal: () =>
+    set((s) => {
+      if (s.bottomTerminalOpen) return { bottomTerminalOpen: false };
+      // Opening the dock takes over from the right-panel terminal.
+      if (s.rightPanelTab === "terminal") {
+        return { bottomTerminalOpen: true, rightPanelTab: "none", rightPanelOpen: false };
+      }
+      return { bottomTerminalOpen: true };
+    }),
+  setBottomTerminalOpen: (bottomTerminalOpen) =>
+    set((s) =>
+      bottomTerminalOpen
+        ? s.rightPanelOpen && s.rightPanelTab === "terminal"
+          ? { bottomTerminalOpen: true, rightPanelTab: "none", rightPanelOpen: false }
+          : // A hidden right-panel terminal keeps its tab: reopening the panel
+            // then hands the surface back instead of showing two terminals.
+            { bottomTerminalOpen: true }
+        : { bottomTerminalOpen: false },
+    ),
   toggleProjectWidget: () => set((s) => ({ projectWidgetOpen: !s.projectWidgetOpen })),
   setProjectWidgetOpen: (projectWidgetOpen) => set({ projectWidgetOpen }),
   setRightPanelTab: (tab) =>
@@ -212,6 +240,7 @@ export const useUiStore = create<UiState>((set) => ({
       rightPanelTab: tab,
       rightPanelOpen: true,
       sidebarOpen: isNarrowViewport() ? false : s.sidebarOpen,
+      bottomTerminalOpen: tab === "terminal" ? false : s.bottomTerminalOpen,
     })),
   setPaletteOpen: (paletteOpen) => set({ paletteOpen }),
   setComposerFocusThreadId: (composerFocusThreadId) => set({ composerFocusThreadId }),
@@ -243,7 +272,9 @@ export const useUiStore = create<UiState>((set) => ({
     set({ rightPanelWidth });
     if (persist && isTauri()) void persistLayout();
   },
-  setSelectedInstanceId: (selectedInstanceId) => set({ selectedInstanceId }),
+  setSelectedInstanceId: (selectedInstanceId) =>
+    set((s) => ({ selectedInstanceId, warmupGeneration: s.warmupGeneration + 1 })),
+  restoreSelectedInstanceId: (selectedInstanceId) => set({ selectedInstanceId }),
   rememberInstance: (threadId, instanceId) =>
     set((s) => ({
       instanceByThread: { ...s.instanceByThread, [threadId]: instanceId },
@@ -270,13 +301,22 @@ export const useUiStore = create<UiState>((set) => ({
     try {
       const fetched = await providersInstancesList(); // [] outside Tauri
       const instances = Array.isArray(fetched) ? fetched : [];
-      set((s) => ({
-        instances,
-        selectedInstanceId:
+      set((s) => {
+        const nextSelected =
           s.selectedInstanceId && instances.some((i) => i.id === s.selectedInstanceId)
             ? s.selectedInstanceId
-            : (instances[0]?.id ?? null),
-      }));
+            : (instances[0]?.id ?? null);
+        return {
+          instances,
+          selectedInstanceId: nextSelected,
+          instancesLoaded: true,
+          // A boot-time default is an implicit pick: warm it once.
+          warmupGeneration:
+            nextSelected && nextSelected !== s.selectedInstanceId
+              ? s.warmupGeneration + 1
+              : s.warmupGeneration,
+        };
+      });
     } catch (err) {
       console.error("providers_instances_list failed", err);
     }

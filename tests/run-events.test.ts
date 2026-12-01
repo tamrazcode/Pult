@@ -458,6 +458,87 @@ describe("runEvents subscriptions", () => {
     );
   });
 
+  it("resolves threadId from RunEventsPayload when events arrive before registerRun", async () => {
+    const { useRunsStore, useThreadsStore } = await setup();
+    const { useGitStore } = await import("../src/stores/git");
+    const refresh = vi.spyOn(useGitStore.getState(), "refresh").mockResolvedValue(undefined);
+
+    useThreadsStore.setState({
+      threads: [
+        {
+          id: "thread-early",
+          projectId: null,
+          title: "Initial",
+          status: "working",
+          pinned: false,
+          createdAt: 100,
+          updatedAt: 100,
+        },
+      ],
+      activeThreadId: null,
+      unreadIds: [],
+      loaded: true,
+    });
+
+    ipcMocks.handlers.onRunEvents!({
+      runId: "run-early",
+      threadId: "thread-early",
+      events: [
+        {
+          id: "evt-early-title",
+          runId: "run-early",
+          seq: 1,
+          ts: 1001,
+          kind: "session_info",
+          payload: { title: "Early Title" },
+        },
+        {
+          id: "evt-early-cmds",
+          runId: "run-early",
+          seq: 2,
+          ts: 1002,
+          kind: "commands_update",
+          payload: {
+            commands: [{ name: "plan", description: "Make a plan" }],
+          },
+        },
+        {
+          id: "evt-early-file",
+          runId: "run-early",
+          seq: 3,
+          ts: 1003,
+          kind: "file_changed",
+          payload: { path: "src/a.ts", diff: "@@ diff", added: 1, removed: 0 },
+        },
+        {
+          id: "evt-early-done",
+          runId: "run-early",
+          seq: 4,
+          ts: 1004,
+          kind: "run_finished",
+          payload: { stopReason: "end_turn" },
+        },
+      ],
+    });
+    await flushMicrotasks();
+
+    expect(useRunsStore.getState().runThreadId("run-early")).toBe("thread-early");
+    expect(useThreadsStore.getState().threads[0].title).toBe("Early Title");
+    expect(useRunsStore.getState().commandsByThread["thread-early"]).toEqual([
+      { name: "plan", description: "Make a plan" },
+    ]);
+    expect(useThreadsStore.getState().unreadIds).toContain("thread-early");
+    expect(ipcMocks.notifyRunFinished).toHaveBeenCalledWith(
+      "done",
+      "Agent finished",
+      "Early Title is ready for you.",
+    );
+
+    await vi.advanceTimersByTimeAsync(600);
+    expect(refresh).toHaveBeenCalledWith("thread-early");
+    refresh.mockRestore();
+  });
+
   it("surfaces the reason when a queued message could not start", async () => {
     const { useUiStore } = await setup();
 

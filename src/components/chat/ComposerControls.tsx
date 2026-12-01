@@ -362,7 +362,13 @@ export function ProviderModelPicker({ threadId }: { threadId?: string }) {
   const router = useRouter();
 
   useEffect(() => {
-    if (isTauri()) void loadInstances();
+    if (
+      isTauri() &&
+      !useUiStore.getState().instancesLoaded &&
+      useUiStore.getState().instances.length === 0
+    ) {
+      void loadInstances();
+    }
   }, [loadInstances]);
 
   useEffect(() => {

@@ -27,6 +27,10 @@ const appliedByRun = new Map<string, Set<string>>();
 const activeViewByRun = new Map<string, object>();
 const ownerByRun = new Map<string, RunOwner>();
 const recentThreadIds: string[] = [];
+/** Thread hinted by the transport for a run whose registerRun has not landed. */
+const earlyThreadByRun = new Map<string, string>();
+/** Threads whose full transcript is already in the reactive store. */
+const hydratedThreads = new Set<string>();
 
 /**
  * Dedup set for one run. Reused only when `view` is the view the set was last
@@ -58,7 +62,29 @@ export function resetAppliedEvents(runId: string): void {
 
 /** Registers/refreshes ownership; a re-hydrated run becomes warm again. */
 export function markRunOwned(runId: string, threadId: string, instanceId: string): void {
+  earlyThreadByRun.delete(runId);
   ownerByRun.set(runId, { threadId, instanceId, warm: true });
+}
+
+/** Thread from the transport hint, used until the run record is registered. */
+export function rememberEarlyRunThread(runId: string, threadId: string): void {
+  earlyThreadByRun.set(runId, threadId);
+}
+
+export function earlyThreadForRun(runId: string): string | undefined {
+  return earlyThreadByRun.get(runId);
+}
+
+export function markThreadHydrated(threadId: string): void {
+  hydratedThreads.add(threadId);
+}
+
+export function isThreadHydrated(threadId: string): boolean {
+  return hydratedThreads.has(threadId);
+}
+
+export function unmarkThreadHydrated(threadId: string): void {
+  hydratedThreads.delete(threadId);
 }
 
 export function ownerThreadForRun(runId: string): string | undefined {
@@ -91,6 +117,10 @@ export function forgetThreadRuns(threadId: string): void {
     appliedByRun.delete(runId);
     activeViewByRun.delete(runId);
   }
+  for (const [runId, earlyThreadId] of earlyThreadByRun) {
+    if (earlyThreadId === threadId) earlyThreadByRun.delete(runId);
+  }
+  hydratedThreads.delete(threadId);
 }
 
 export function touchRecentThread(threadId: string): void {

@@ -59,7 +59,7 @@ import {
   isNativeSubagentItem,
   nativeSubagentInfo,
 } from "../../lib/nativeSubagents";
-import type { DelegatedTask, ImageInput, TranscriptImage } from "../../lib/types";
+import type { DelegatedTask, ImageInput, RunStatus, TranscriptImage } from "../../lib/types";
 import { useThreadsStore } from "../../stores/threads";
 import { useSettingsStore } from "../../stores/settings";
 import { useDraftsStore } from "../../stores/drafts";
@@ -211,8 +211,22 @@ export function MessagesTimeline({ threadId }: { threadId?: string }) {
     if (threadId) void useSubagentsStore.getState().load(threadId);
   }, [threadId]);
   // Checkpoints arrive with the run and stay valid for finished turns.
+  const prevRunStatusRef = useRef<Record<string, RunStatus | undefined>>({});
   useEffect(() => {
-    if (threadId) void useGitStore.getState().loadCheckpoints?.(threadId);
+    if (!threadId) return;
+    const status = activeRun?.status;
+    const prevStatus = prevRunStatusRef.current[threadId];
+    prevRunStatusRef.current[threadId] = status;
+    const finished =
+      (prevStatus === "running" || prevStatus === "queued") &&
+      status !== undefined &&
+      status !== "running" &&
+      status !== "queued";
+    if (finished) {
+      void useGitStore.getState().loadCheckpoints?.(threadId, { force: true });
+    } else if (!useGitStore.getState().byThread[threadId]?.checkpointsLoaded) {
+      void useGitStore.getState().loadCheckpoints?.(threadId);
+    }
   }, [threadId, activeRun?.status]);
   const hasView = view !== undefined;
   const hasContent =
@@ -609,7 +623,7 @@ export function ThinkingAscii() {
     return () => window.clearInterval(timer);
   }, [frames.length]);
   return (
-    <span aria-hidden className="inline-block w-3 shrink-0 text-accent">
+    <span aria-hidden data-search-ignore className="inline-block w-3 shrink-0 text-accent">
       {frames[frame]}
     </span>
   );
@@ -1377,7 +1391,7 @@ function WorkingTimer({ startedAt }: { startedAt: number }) {
     return () => window.clearInterval(timer);
   }, []);
   return (
-    <div className="flex items-center gap-2 py-1 text-sm text-text-tertiary">
+    <div data-search-ignore className="flex items-center gap-2 py-1 text-sm text-text-tertiary">
       <ThinkingAscii />
       <span className="activity-shimmer">
         {t("chat.workingFor", { duration: formatDuration(startedAt, now) })}

@@ -304,7 +304,7 @@ export function Composer({ threadId }: { threadId?: string }) {
       remembered !== useUiStore.getState().selectedInstanceId &&
       instances.some((instance) => instance.id === remembered)
     ) {
-      useUiStore.getState().setSelectedInstanceId(remembered);
+      useUiStore.getState().restoreSelectedInstanceId(remembered);
     }
   }, [threadId, instances, runs]);
   const pendingApproval = useRunsStore((s) =>

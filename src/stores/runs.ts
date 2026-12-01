@@ -22,15 +22,19 @@ import type { TimelineRunEntry } from "./threadTimeline";
 import {
   appliedEventsForView,
   bindAppliedView,
+  earlyThreadForRun,
   evictRun,
   forgetRecentThread,
   forgetThreadRuns,
   isRunEvicted,
   markRunOwned,
+  markThreadHydrated,
   ownerThreadForRun,
   recentThreadIdsList,
+  rememberEarlyRunThread,
   resetAppliedEvents,
   touchRecentThread,
+  unmarkThreadHydrated,
 } from "./runHistoryCache";
 
 export { threadTimelineItems };
@@ -302,9 +306,9 @@ interface RunsState {
     queueEpochAtStart?: number,
   ) => void;
   /** Applies a "run:event" payload; seeds a view for unknown runs. */
-  receiveRunEvent: (runId: string, event: AppEvent) => void;
+  receiveRunEvent: (runId: string, event: AppEvent, threadIdHint?: string | null) => void;
   /** Applies a whole coalesced batch in ONE store notification. */
-  receiveRunEventsBatch: (runId: string, events: AppEvent[]) => void;
+  receiveRunEventsBatch: (runId: string, events: AppEvent[], threadIdHint?: string | null) => void;
   /** Replaces the thread's queue ("queue:update" / threads_get). */
   setQueue: (threadId: string, items: QueueItem[]) => void;
   /** Thread id for a run, or null when unknown (event fan-in helpers). */
@@ -388,6 +392,7 @@ function withTrim(
 ): { patch: Partial<RunsState>; evicted: string[] } {
   const trimmed = trimHistory({ ...s, ...patch });
   if (!trimmed) return { patch, evicted: [] };
+  for (const threadId of trimmed.evictedThreadIds) unmarkThreadHydrated(threadId);
   return {
     patch: {
       ...patch,
@@ -541,6 +546,7 @@ export const useRunsStore = create<RunsState>((set, get) => ({
     desiredConfig,
     queueEpochAtStart,
   ) => {
+    markThreadHydrated(threadId);
     let evictedThreads: string[] = [];
     set((s) => {
       // Merge, don't replace: a threads_get snapshot taken before a local
@@ -673,11 +679,16 @@ export const useRunsStore = create<RunsState>((set, get) => ({
     }
   },
 
-  receiveRunEventsBatch: (runId, events) => {
+  receiveRunEventsBatch: (runId, events, threadIdHint) => {
     if (events.length === 0) return;
     let evictedThreads: string[] = [];
     set((s) => {
-      const threadId = threadIdForRun(s, runId);
+      // The backend names the thread on the transport; remember it so thread
+      // side effects work before runs_dispatch/registerRun lands.
+      if (threadIdHint && threadIdForRun(s, runId) === undefined && !isRunEvicted(runId)) {
+        rememberEarlyRunThread(runId, threadIdHint);
+      }
+      const threadId = threadIdForRun(s, runId) ?? (threadIdHint || undefined);
       const priorView = s.viewsByRun[runId];
       // Ownership without a view means the transcript was evicted: late events
       // must not resurrect it, but terminal/queue side effects still land.
@@ -737,8 +748,9 @@ export const useRunsStore = create<RunsState>((set, get) => ({
         // Thread-level session state: slash commands and agent-chosen titles.
         if (event.kind === "commands_update") {
           // An evicted transcript must not regrow its heavy command list; a
-          // reopen replays it from the transcript.
-          if (threadId && s.runsByThread[threadId]) {
+          // reopen replays it from the transcript. A pre-register event (hinted
+          // thread, run not yet evicted) still seeds the thread's menu.
+          if (threadId && (s.runsByThread[threadId] || !isRunEvicted(runId))) {
             commandsByThread = { ...commandsByThread, [threadId]: event.payload.commands };
           }
           continue;
@@ -842,7 +854,8 @@ export const useRunsStore = create<RunsState>((set, get) => ({
     }
   },
 
-  receiveRunEvent: (runId, event) => get().receiveRunEventsBatch(runId, [event]),
+  receiveRunEvent: (runId, event, threadIdHint) =>
+    get().receiveRunEventsBatch(runId, [event], threadIdHint),
   markCancelling: (runId) =>
     set((s) => ({
       cancellingByRun: { ...s.cancellingByRun, [runId]: true },
@@ -998,7 +1011,7 @@ function threadIdForRun(
   for (const [threadId, runs] of Object.entries(s.runsByThread)) {
     if (runs.some((r) => r.id === runId)) return threadId;
   }
-  return ownerThreadForRun(runId);
+  return ownerThreadForRun(runId) ?? earlyThreadForRun(runId);
 }
 
 /** Patches one run record in place (immutably) across all threads. */

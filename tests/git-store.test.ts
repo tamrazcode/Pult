@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type * as IpcModule from "../src/lib/ipc";
-import type { DiffFile, GitDiffSummary } from "../src/lib/types";
+import type { DiffFile, GitDiffSummary, GitStatus } from "../src/lib/types";
 
 const { gitGhAvailable, gitStatus, gitDiffSummary, gitDiffFile } = vi.hoisted(() => ({
   gitGhAvailable: vi.fn(async (): Promise<boolean> => true),
@@ -160,5 +160,90 @@ describe("git store thread cleanup", () => {
     finishPatch(file);
     await retry;
     expect(useGitStore.getState().byThread.cold.filePatches[file.path]?.file).toBe(file);
+  });
+
+  it("ignores a stale in-flight refresh response superseded by a newer refresh", async () => {
+    let resolveFirstStatus!: (value: GitStatus) => void;
+    let resolveFirstDiff!: (value: GitDiffSummary) => void;
+    let resolveSecondStatus!: (value: GitStatus) => void;
+    let resolveSecondDiff!: (value: GitDiffSummary) => void;
+
+    gitStatus
+      .mockReturnValueOnce(new Promise((resolve) => (resolveFirstStatus = resolve)))
+      .mockReturnValueOnce(new Promise((resolve) => (resolveSecondStatus = resolve)));
+    gitDiffSummary
+      .mockReturnValueOnce(new Promise((resolve) => (resolveFirstDiff = resolve)))
+      .mockReturnValueOnce(new Promise((resolve) => (resolveSecondDiff = resolve)));
+
+    const first = useGitStore.getState().refresh("r-race");
+    const second = useGitStore.getState().refresh("r-race");
+
+    resolveSecondStatus({
+      repoRoot: "/repo",
+      branch: "feature",
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+      entries: [],
+    });
+    resolveSecondDiff({
+      repoRoot: "/repo",
+      base: "HEAD",
+      totalAdded: 2,
+      totalRemoved: 0,
+      files: [],
+    });
+    await second;
+
+    resolveFirstStatus({
+      repoRoot: "/repo",
+      branch: "stale",
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+      entries: [],
+    });
+    resolveFirstDiff({
+      repoRoot: "/repo",
+      base: "HEAD",
+      totalAdded: 99,
+      totalRemoved: 0,
+      files: [],
+    });
+    await first;
+
+    const entry = useGitStore.getState().byThread["r-race"];
+    expect(entry.status?.branch).toBe("feature");
+    expect(entry.diff?.totalAdded).toBe(2);
+    expect(entry.loading).toBe(false);
+  });
+
+  it("drops late in-flight refresh results after clearThread", async () => {
+    let resolveStatus!: (value: GitStatus) => void;
+    let resolveDiff!: (value: GitDiffSummary) => void;
+    gitStatus.mockReturnValueOnce(new Promise((resolve) => (resolveStatus = resolve)));
+    gitDiffSummary.mockReturnValueOnce(new Promise((resolve) => (resolveDiff = resolve)));
+
+    const pending = useGitStore.getState().refresh("r-del");
+    useGitStore.getState().clearThread("r-del");
+
+    resolveStatus({
+      repoRoot: "/repo",
+      branch: "zombie",
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+      entries: [],
+    });
+    resolveDiff({
+      repoRoot: "/repo",
+      base: "HEAD",
+      totalAdded: 1,
+      totalRemoved: 0,
+      files: [],
+    });
+    await pending;
+
+    expect(useGitStore.getState().byThread["r-del"]).toBeUndefined();
   });
 });

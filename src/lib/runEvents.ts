@@ -57,7 +57,10 @@ export async function resyncLiveState(): Promise<void> {
 }
 
 /** Post-fold side effects, shared by single and batched event deliveries. */
-function afterRunEvents(runId: string, events: AppEvent[]): void {
+function afterRunEvents(runId: string, events: AppEvent[], threadIdHint?: string | null): void {
+  // A terminal event can outrun runs_dispatch/registerRun; the transport's
+  // threadId keeps unread badges, notifications and git refresh working.
+  const threadId = useRunsStore.getState().runThreadId(runId) ?? threadIdHint ?? null;
   let refreshGit = false;
   for (const event of events) {
     // Capability changes arrive as a targeted event; patch the cached
@@ -74,7 +77,6 @@ function afterRunEvents(runId: string, events: AppEvent[]): void {
       refreshGit = true;
     }
     if (event.kind === "run_finished") {
-      const threadId = useRunsStore.getState().runThreadId(runId);
       const thread = useThreadsStore.getState().threads.find((item) => item.id === threadId);
       // A child run is progress inside the parent card: no unread badge or OS
       // notification, even when its thread happens to be open.
@@ -98,10 +100,7 @@ function afterRunEvents(runId: string, events: AppEvent[]): void {
     }
   }
   // Diff panel freshness: every write re-projects the git diff (debounced).
-  if (refreshGit) {
-    const threadId = useRunsStore.getState().runThreadId(runId);
-    if (threadId) scheduleGitRefresh(threadId);
-  }
+  if (refreshGit && threadId) scheduleGitRefresh(threadId);
 }
 
 function instanceIdForRun(runId: string): string | null {
@@ -121,13 +120,13 @@ function instanceIdForRun(runId: string): string | null {
  */
 export async function ensureRunEventSubscriptions(): Promise<void> {
   if (!isTauri() || unlisten) return;
-  const offRun = await onRunEvent(({ runId, event }) => {
-    useRunsStore.getState().receiveRunEvent(runId, event);
-    afterRunEvents(runId, [event]);
+  const offRun = await onRunEvent(({ runId, threadId, event }) => {
+    useRunsStore.getState().receiveRunEvent(runId, event, threadId);
+    afterRunEvents(runId, [event], threadId);
   });
-  const offRunBatch = await onRunEvents(({ runId, events }) => {
-    useRunsStore.getState().receiveRunEventsBatch(runId, events);
-    afterRunEvents(runId, events);
+  const offRunBatch = await onRunEvents(({ runId, threadId, events }) => {
+    useRunsStore.getState().receiveRunEventsBatch(runId, events, threadId);
+    afterRunEvents(runId, events, threadId);
   });
   const offCaps = await onAgentCaps((caps) => {
     useUiStore.getState().patchInstance(caps.instanceId, {

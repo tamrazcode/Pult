@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+﻿import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useState } from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { CommandPalette, useGlobalHotkeys } from "../src/components/ui/CommandPalette";
@@ -130,5 +130,49 @@ describe("CommandPalette", () => {
     expect(useUiStore.getState().sidebarOpen).toBe(false);
     expect(focusSpy).not.toHaveBeenCalled();
     expect(document.activeElement).not.toBe(trigger);
+  });
+
+  it("searches beyond the 12th thread, excludes subagent threads, and caps displayed threads at 20", () => {
+    const rootThreads = Array.from({ length: 25 }, (_, i) => ({
+      id: `root-${i + 1}`,
+      projectId: null,
+      title: i === 24 ? "Needle twenty-five" : `Root thread ${i + 1}`,
+      status: "settled" as const,
+      pinned: false,
+      createdAt: i + 1,
+      updatedAt: i + 1,
+    }));
+    const childThreads = [
+      {
+        id: "child-1",
+        projectId: null,
+        title: "Needle subagent child",
+        status: "settled" as const,
+        pinned: false,
+        createdAt: 100,
+        updatedAt: 100,
+        parentThreadId: "root-1",
+        depth: 1,
+      },
+    ];
+    useThreadsStore.setState({
+      threads: [...rootThreads, ...childThreads],
+      activeThreadId: null,
+    });
+
+    render(<CommandPalette open onClose={vi.fn()} />);
+
+    // With empty query, root thread results are capped at 20 and subagent threads excluded.
+    expect(screen.getByText("Root thread 1")).toBeInTheDocument();
+    expect(screen.getByText("Root thread 20")).toBeInTheDocument();
+    expect(screen.queryByText("Root thread 21")).toBeNull();
+    expect(screen.queryByText("Needle twenty-five")).toBeNull();
+    expect(screen.queryByText("Needle subagent child")).toBeNull();
+
+    // Filtering searches ALL root threads (including #25) while still excluding subagent threads.
+    const input = screen.getByRole("textbox", { name: "Search commands" });
+    fireEvent.change(input, { target: { value: "Needle" } });
+    expect(screen.getByText("Needle twenty-five")).toBeInTheDocument();
+    expect(screen.queryByText("Needle subagent child")).toBeNull();
   });
 });

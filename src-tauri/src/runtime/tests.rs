@@ -5297,3 +5297,44 @@ async fn set_instances_drops_warm_conn_and_rejects_inflight_warmup_with_old_conf
     runtime.shutdown().await;
     let _ = std::fs::remove_dir_all(&sandbox);
 }
+
+#[test]
+fn emit_run_events_includes_thread_id_on_payload() {
+    let (runtime, sink) = mock_runtime();
+    runtime.store().create_thread(&thread_record("th-evt-id")).unwrap();
+    runtime
+        .store()
+        .create_run(&run_record("run-evt-id", "th-evt-id", "running"))
+        .unwrap();
+
+    let evt = crate::events::Event::new(
+        "run-evt-id",
+        1,
+        crate::events::EventKind::SessionInfo {
+            title: Some("Renamed".to_string()),
+        },
+    );
+    runtime.emit_run_event("run-evt-id", &evt);
+    runtime.emit_run_events("run-evt-id", std::slice::from_ref(&evt));
+
+    let emitted = sink.0.lock().expect("sink lock");
+    let single = emitted
+        .iter()
+        .find(|(name, _)| name == "run:event")
+        .expect("run:event emitted");
+    assert_eq!(
+        single.1.get("threadId").and_then(|v| v.as_str()),
+        Some("th-evt-id"),
+        "run:event payload must include threadId"
+    );
+
+    let batch = emitted
+        .iter()
+        .find(|(name, _)| name == "run:events")
+        .expect("run:events emitted");
+    assert_eq!(
+        batch.1.get("threadId").and_then(|v| v.as_str()),
+        Some("th-evt-id"),
+        "run:events payload must include threadId"
+    );
+}

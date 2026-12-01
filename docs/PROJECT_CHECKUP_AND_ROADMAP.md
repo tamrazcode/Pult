@@ -172,7 +172,7 @@
   - **Где:** [src-tauri/src/runtime/mod.rs](../src-tauri/src/runtime/mod.rs) (`L4709-4794`, `L1220-1230`), [src-tauri/src/drivers/pi_rpc.rs](../src-tauri/src/drivers/pi_rpc.rs) (`L196`, `L321-334`), [src-tauri/src/mcp/gateway.rs](../src-tauri/src/mcp/gateway.rs) (`L138`, `L289-340`).
   - **Решение:** Вынести `read_file_sandboxed` / `write_file_sandboxed` / `TextDiff` и `taskkill` в `spawn_blocking` с лимитами размера; применить `cap_tool_payload` (256 КБ) и ограничение длины строки `stderr` в `pi_rpc.rs`/`acp.rs`; заменить глобальный `initialize_lock` в `McpGateway` на лок по `server_id`; чистить `inner.warm` при изменении настроек провайдера.
 
-- [ ] **P2-3. Починка гонок и UX-дефектов фронтенда**
+- [x] **P2-3. Починка гонок и UX-дефектов фронтенда**
   - **Где:** [src/components/chat/ThreadSearchBar.tsx](../src/components/chat/ThreadSearchBar.tsx), [src/routes/thread.$threadId.tsx](../src/routes/thread.$threadId.tsx), [src/components/terminal/TerminalPane.tsx](../src/components/terminal/TerminalPane.tsx), [src/components/browser/BrowserPanel.tsx](../src/components/browser/BrowserPanel.tsx), [src/lib/commands.ts](../src/lib/commands.ts).
   - **Решение:**
     1. Исключить спиннер/таймер (`[data-search-ignore]`) из `MutationObserver` в `ThreadSearchBar`, чтобы поиск `Mod+F` не сбрасывал активное совпадение и скролл каждые 90 мс во время работы агента.

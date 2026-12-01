@@ -13,7 +13,9 @@ interface SubagentsState {
   order: string[];
   /** Finishes seen before the task itself (spawn/load may arrive later). */
   finished: Record<string, SubagentFinishedPayload>;
-  load: (threadId: string) => Promise<void>;
+  /** Threads whose list was already fetched; a revisit skips the refetch. */
+  loadedThreads?: Record<string, boolean>;
+  load: (threadId: string, force?: boolean) => Promise<void>;
   upsert: (task: DelegatedTask) => void;
   applySpawned: (payload: SubagentSpawnedPayload) => void;
   applyFinished: (payload: SubagentFinishedPayload) => void;
@@ -55,9 +57,13 @@ export const useSubagentsStore = create<SubagentsState>()((set, get) => ({
   tasks: {},
   order: [],
   finished: {},
-  load: async (threadId) => {
+  loadedThreads: {},
+  load: async (threadId, force = false) => {
     if (!isTauri()) return;
-    const tasks = await orchestratorTasksList(threadId).catch(() => []);
+    if (!force && get().loadedThreads?.[threadId]) return;
+    const tasks = await orchestratorTasksList(threadId).catch(() => null);
+    // A failed fetch stays unloaded so the next visit retries.
+    if (!tasks) return;
     set((state) => {
       const next = { ...state.tasks };
       const order = [...state.order];
@@ -68,7 +74,11 @@ export const useSubagentsStore = create<SubagentsState>()((set, get) => ({
         );
         if (!order.includes(task.taskId)) order.push(task.taskId);
       }
-      return { tasks: next, order };
+      return {
+        tasks: next,
+        order,
+        loadedThreads: { ...(state.loadedThreads ?? {}), [threadId]: true },
+      };
     });
   },
   upsert: (task) => {
@@ -127,17 +137,21 @@ export const useSubagentsStore = create<SubagentsState>()((set, get) => ({
   },
   clearThread: (threadId) =>
     set((state) => {
+      const loadedThreads = { ...(state.loadedThreads ?? {}) };
+      const wasLoaded = threadId in loadedThreads;
+      delete loadedThreads[threadId];
       const dropped = new Set(
         Object.values(state.tasks)
           .filter((task) => task.parentThreadId === threadId)
           .map((task) => task.taskId),
       );
-      if (dropped.size === 0) return state;
+      if (dropped.size === 0) return wasLoaded ? { loadedThreads } : state;
       return {
         tasks: Object.fromEntries(
           Object.entries(state.tasks).filter(([taskId]) => !dropped.has(taskId)),
         ),
         order: state.order.filter((taskId) => !dropped.has(taskId)),
+        loadedThreads,
       };
     }),
 }));

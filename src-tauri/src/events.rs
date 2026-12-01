@@ -228,6 +228,9 @@ pub struct AgentCapsPayload {
 #[serde(rename_all = "camelCase")]
 pub struct RunEventsPayload {
     pub run_id: String,
+    /// Owning thread, so a listener can place the run before `run:started`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
     pub events: Vec<Event>,
 }
 

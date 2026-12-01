@@ -31,6 +31,20 @@ function searchableTextNodes(root: Node): Text[] {
   return nodes;
 }
 
+function isIgnoredNode(node: Node): boolean {
+  const element = node instanceof Element ? node : node.parentElement;
+  return element?.closest("[data-search-ignore]") != null;
+}
+
+/** Spinners and clocks opt out; their churn must not re-walk the transcript. */
+function mutationIsIgnored(record: MutationRecord): boolean {
+  const target = record.target instanceof Element ? record.target : record.target.parentElement;
+  if (target?.closest("[data-search-ignore]")) return true;
+  if (record.type !== "childList") return false;
+  const nodes = [...record.addedNodes, ...record.removedNodes];
+  return nodes.length > 0 && nodes.every(isIgnoredNode);
+}
+
 function findMatches(root: Node, query: string): Range[] {
   const needle = query.toLowerCase();
   const matches: Range[] = [];
@@ -86,7 +100,8 @@ export function ThreadSearchBar({
     // The transcript keeps mutating while the run streams: re-walk it without
     // keeping ranges that point at replaced text nodes.
     if (typeof MutationObserver === "undefined") return;
-    const observer = new MutationObserver(() => {
+    const observer = new MutationObserver((records) => {
+      if (records.every(mutationIsIgnored)) return;
       if (!frame) frame = requestAnimationFrame(run);
     });
     observer.observe(root, { childList: true, subtree: true, characterData: true });

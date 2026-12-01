@@ -1,6 +1,6 @@
 import { useRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 
 const { loadCheckpoints, viewCheckpointDiff, restoreCheckpoint } = vi.hoisted(() => ({
   loadCheckpoints: vi.fn(async () => undefined),
@@ -150,6 +150,45 @@ describe("ThreadSearchBar", () => {
     expect(all?.ranges).toHaveLength(3);
     expect(set).toHaveBeenCalledWith("pult-search-active", expect.any(FakeHighlight));
   });
+
+  it("does not reset activeIndex or re-scroll when only [data-search-ignore] nodes mutate", async () => {
+    function IgnoredMutationHarness() {
+      const ref = useRef<HTMLDivElement>(null);
+      return (
+        <>
+          <div ref={ref}>
+            <p>alpha one</p>
+            <p>alpha two</p>
+            <div data-search-ignore>
+              <span data-testid="ignored-spinner">⠋</span>
+              <span>Working for 1s</span>
+            </div>
+          </div>
+          <ThreadSearchBar containerRef={ref} onClose={vi.fn()} />
+        </>
+      );
+    }
+
+    render(<IgnoredMutationHarness />);
+    const input = screen.getByRole("textbox", { name: "Find in thread" });
+    fireEvent.change(input, { target: { value: "alpha" } });
+    expect(screen.getByText("1 of 2")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Next match" }));
+    expect(screen.getByText("2 of 2")).toBeInTheDocument();
+
+    const scrollSpy = Element.prototype.scrollIntoView as ReturnType<typeof vi.fn>;
+    scrollSpy.mockClear();
+
+    await act(async () => {
+      const spinner = screen.getByTestId("ignored-spinner");
+      spinner.firstChild!.textContent = "⠙";
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+
+    expect(screen.getByText("2 of 2")).toBeInTheDocument();
+    expect(scrollSpy).not.toHaveBeenCalled();
+  });
 });
 
 describe("MessagesTimeline Mod+F", () => {
@@ -181,6 +220,24 @@ describe("MessagesTimeline Mod+F", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Close search" }));
     expect(screen.queryByRole("textbox", { name: "Find in thread" })).toBeNull();
+  });
+
+  it("marks ThinkingAscii and WorkingTimer with data-search-ignore while streaming", () => {
+    useRunsStore.setState({
+      runsByThread: { th: [makeRun("r-stream", "running", 0)] },
+      viewsByRun: {
+        "r-stream": {
+          items: [{ type: "user", text: "go", images: [] }],
+          streaming: true,
+        },
+      },
+    });
+
+    render(<MessagesTimeline threadId="th" />);
+    const working = screen.getByText(/Working for/);
+    expect(working.closest("[data-search-ignore]")).not.toBeNull();
+    const spinner = screen.getByText("⠋");
+    expect(spinner.closest("[data-search-ignore]")).not.toBeNull();
   });
 });
 

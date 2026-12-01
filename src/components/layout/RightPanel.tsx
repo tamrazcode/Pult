@@ -59,6 +59,7 @@ export function RightPanel({ width }: { width: number }) {
   const t = useT();
   const tab = useUiStore((s) => s.rightPanelTab);
   const setTab = useUiStore((s) => s.setRightPanelTab);
+  const rightPanelOpen = useUiStore((s) => s.rightPanelOpen);
   const activeThreadId = useThreadsStore((s) => s.activeThreadId);
 
   useEffect(() => {
@@ -154,7 +155,11 @@ export function RightPanel({ width }: { width: number }) {
           ) : tab === "browser" ? (
             <BrowserPanel threadId={activeThreadId} />
           ) : tab === "terminal" ? (
-            <TerminalPanel threadId={activeThreadId} />
+            // A closed panel keeps the xterm unmounted: BottomTerminalDrawer
+            // owns the one live terminal.
+            rightPanelOpen ? (
+              <TerminalPanel threadId={activeThreadId} />
+            ) : null
           ) : tab === "pull-requests" ? (
             <div className="min-h-0 flex-1 overflow-y-auto">
               <PullRequestsList />

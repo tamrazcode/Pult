@@ -409,12 +409,16 @@ export interface IpcError {
 export interface RunEventPayload {
   runId: string;
   event: AppEvent;
+  /** Backend-owned thread, carried so early events work before registerRun. */
+  threadId?: string | null;
 }
 
 /** Payload of the batched "run:events" Tauri event (streaming coalescing). */
 export interface RunEventsPayload {
   runId: string;
   events: AppEvent[];
+  /** Backend-owned thread, carried so early events work before registerRun. */
+  threadId?: string | null;
 }
 
 /** Payload of the "agent:process" Tauri event. */

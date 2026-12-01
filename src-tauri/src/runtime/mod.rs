@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use rusqlite::OptionalExtension;
 use serde::Serialize;
 use tokio::sync::mpsc;
 
@@ -237,6 +238,9 @@ struct PendingElicitation {
 #[serde(rename_all = "camelCase")]
 pub struct RunEventPayload {
     pub run_id: String,
+    /// Owning thread, so a listener can place the run before `run:started`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
     pub event: Event,
 }
 
@@ -286,6 +290,8 @@ struct RunState {
     owner_token: String,
     /// Which configured instance owns this run (diagnostics, M6).
     instance_id: String,
+    /// Thread this run belongs to (run-event payloads carry it).
+    thread_id: String,
     /// The agent advertised `_session/steering` for this session.
     steering_supported: bool,
 }
@@ -2705,11 +2711,34 @@ impl AgentRuntime {
         }
     }
 
+    /// Owning thread of a run: the live map answers while the run is up, the
+    /// persisted row covers events emitted around teardown.
+    fn thread_id_for_run(&self, run_id: &str) -> Option<String> {
+        if let Ok(guard) = self.inner.lock() {
+            if let Some(live) = guard.runs.get(run_id) {
+                return Some(live.thread_id.clone());
+            }
+        }
+        self.store
+            .with_read_conn(|conn| {
+                conn.query_row(
+                    "SELECT thread_id FROM runs WHERE id = ?1",
+                    [run_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| crate::PultError::store(format!("thread_id_for_run: {e}")))
+            })
+            .ok()
+            .flatten()
+    }
+
     fn emit_run_event(&self, run_id: &str, event: &Event) {
         self.emit(
             "run:event",
             &RunEventPayload {
                 run_id: run_id.to_string(),
+                thread_id: self.thread_id_for_run(run_id),
                 event: event.clone(),
             },
         );
@@ -2724,6 +2753,7 @@ impl AgentRuntime {
             "run:events",
             &RunEventsPayload {
                 run_id: run_id.to_string(),
+                thread_id: self.thread_id_for_run(run_id),
                 events: events.to_vec(),
             },
         );
@@ -3190,6 +3220,7 @@ async fn run_turn(task: RunTask) -> Result<(), crate::PultError> {
                     session_id: session_id.clone(),
                     owner_token: owner_token.clone(),
                     instance_id: instance_id.clone(),
+                    thread_id: thread_id.clone(),
                     steering_supported,
                 },
             );
@@ -3249,6 +3280,7 @@ async fn run_turn(task: RunTask) -> Result<(), crate::PultError> {
                     session_id: String::new(),
                     owner_token: owner_token.clone(),
                     instance_id: instance_id.clone(),
+                    thread_id: thread_id.clone(),
                     steering_supported: false,
                 },
             );

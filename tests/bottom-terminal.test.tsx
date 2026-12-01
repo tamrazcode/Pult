@@ -6,14 +6,31 @@ vi.mock("../src/components/terminal/TerminalPanel", () => ({
     <div data-testid="terminal-panel">{threadId ?? "none"}</div>
   ),
 }));
+vi.mock("../src/components/files/FilesPanel", () => ({
+  FilesPanel: () => <div data-testid="files-panel" />,
+}));
+vi.mock("../src/components/browser/BrowserPanel", () => ({
+  BrowserPanel: () => <div data-testid="browser-panel" />,
+}));
+vi.mock("../src/components/git/PullRequestsList", () => ({
+  PullRequestsList: () => <div data-testid="pr-panel" />,
+}));
+vi.mock("../src/components/diff/DiffPanel", () => ({
+  DiffPanel: () => <div data-testid="diff-panel" />,
+}));
 
 import { BottomTerminalDrawer } from "../src/components/terminal/BottomTerminalDrawer";
+import { RightPanel } from "../src/components/layout/RightPanel";
 import { STATIC_COMMANDS } from "../src/lib/commands";
 import { useUiStore } from "../src/stores/ui";
 
 describe("bottom terminal", () => {
   beforeEach(() => {
-    useUiStore.setState({ bottomTerminalOpen: false });
+    useUiStore.setState({
+      bottomTerminalOpen: false,
+      rightPanelOpen: false,
+      rightPanelTab: "none",
+    });
   });
 
   it("toggles and explicitly sets the drawer state", () => {
@@ -53,5 +70,61 @@ describe("bottom terminal", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Hide bottom terminal" }));
     expect(useUiStore.getState().bottomTerminalOpen).toBe(false);
+  });
+
+  it("keeps BottomTerminalDrawer and RightPanel Terminal mutually exclusive", () => {
+    useUiStore.getState().setRightPanelTab("terminal");
+    expect(useUiStore.getState().rightPanelOpen).toBe(true);
+    expect(useUiStore.getState().rightPanelTab).toBe("terminal");
+
+    useUiStore.getState().toggleBottomTerminal();
+    expect(useUiStore.getState().bottomTerminalOpen).toBe(true);
+    expect(useUiStore.getState().rightPanelTab).toBe("none");
+    expect(useUiStore.getState().rightPanelOpen).toBe(false);
+
+    useUiStore.getState().setRightPanelTab("terminal");
+    expect(useUiStore.getState().rightPanelTab).toBe("terminal");
+    expect(useUiStore.getState().rightPanelOpen).toBe(true);
+    expect(useUiStore.getState().bottomTerminalOpen).toBe(false);
+
+    useUiStore.getState().toggleRightPanel();
+    expect(useUiStore.getState().rightPanelOpen).toBe(false);
+    useUiStore.getState().setBottomTerminalOpen(true);
+    useUiStore.getState().toggleRightPanel();
+    expect(useUiStore.getState().rightPanelOpen).toBe(true);
+    expect(useUiStore.getState().bottomTerminalOpen).toBe(false);
+
+    useUiStore.getState().setRightPanelTab("diff");
+    useUiStore.getState().setBottomTerminalOpen(true);
+    expect(useUiStore.getState().bottomTerminalOpen).toBe(true);
+    expect(useUiStore.getState().rightPanelOpen).toBe(true);
+    expect(useUiStore.getState().rightPanelTab).toBe("diff");
+  });
+
+  it("never mounts two TerminalPanel instances across BottomTerminalDrawer and hidden RightPanel", () => {
+    useUiStore.setState({
+      rightPanelOpen: false,
+      rightPanelTab: "terminal",
+      bottomTerminalOpen: false,
+    });
+
+    const view = render(
+      <>
+        <BottomTerminalDrawer threadId="t1" />
+        <RightPanel width={420} />
+      </>,
+    );
+
+    expect(screen.queryAllByTestId("terminal-panel")).toHaveLength(0);
+
+    fireEvent.keyDown(window, { key: "Enter", metaKey: false });
+    useUiStore.getState().setBottomTerminalOpen(true);
+    view.rerender(
+      <>
+        <BottomTerminalDrawer threadId="t1" />
+        <RightPanel width={420} />
+      </>,
+    );
+    expect(screen.queryAllByTestId("terminal-panel")).toHaveLength(1);
   });
 });

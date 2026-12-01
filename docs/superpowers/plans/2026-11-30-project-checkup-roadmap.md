@@ -157,6 +157,17 @@ P1-6 закрыта коммитом `6b7805b`.
 
 Final run `bg-1796084698562-20` passed with exit code 0.
 
+## P2-3. Frontend races & UX fixes
+
+- [x] Regression tests confirmed failing before fix (`bg-1796085538941-21`, `bg-1796085539319-22`): `tests/thread-search-scrubber.test.tsx`, `tests/bottom-terminal.test.tsx`, `tests/git-store.test.ts`, `tests/thread-route-cache.test.tsx`, `tests/run-events.test.ts`, `tests/command-palette.test.tsx`, `tests/providers-warmup.test.tsx`, and `emit_run_events_includes_thread_id_on_payload`.
+- [x] Excluded `[data-search-ignore]` (`ThinkingAscii`, `WorkingTimer`) mutations from `ThreadSearchBar`'s `MutationObserver`.
+- [x] Made `BottomTerminalDrawer` and `RightPanel -> Terminal` mutually exclusive in `useUiStore`, keeping `TerminalPanel` unmounted when `RightPanel` is closed.
+- [x] Eliminated `"Loading..."` flash, `RightPanel` double remount, and cached-thread IPC storms (`threadsGet`, `gitStatus`, `gitDiffSummary`, `gitCheckpointsList`, `orchestratorTasksList`, `providersInstancesList`), plus added a sequence guard and `clearThread` invalidation to `useGitStore.refresh`.
+- [x] Added `threadId` onto `RunEventPayload` / `RunEventsPayload` from Rust (`AgentRuntime::thread_id_for_run`) and propagated early `threadId` hints through `runEvents.ts`, `runs.ts`, and `runHistoryCache.ts` before `registerRun`.
+- [x] Removed the 12-thread pre-slice and subagent child threads from `buildCommands`, filtering all root threads first and capping displayed palette threads at 20.
+- [x] Added `restoreSelectedInstanceId` so browsing old threads restores the remembered provider without triggering `providersWarmup`.
+- [x] Verified with `pnpm.cmd typecheck && pnpm.cmd lint && pnpm.cmd test` (`bg-1796086154581-25`: 83 files, 640 passed, 14 skipped) and `cargo clippy --all-targets -- -D warnings && cargo test --lib && pnpm.cmd tauri build --no-bundle` (`bg-1796086122884-24`, exit 0).
+
 ### Подготовка следующих пунктов
 
 - P0-4. `browser::resolve_local` выбирает корень, у SVG два места записи заголовков для GET и HEAD. Сохранить привязку относительных ресурсов и сравнивать канонические формы Windows. Для теста есть локальный помощник `StaticServer`.

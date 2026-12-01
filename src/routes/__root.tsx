@@ -65,6 +65,7 @@ function RootLayout() {
   );
   const pendingThreadId = useUiStore((s) => s.pendingThreadId);
   const selectedInstanceId = useUiStore((s) => s.selectedInstanceId);
+  const warmupGeneration = useUiStore((s) => s.warmupGeneration);
   const selectedProjectId = useProjectsStore((s) => s.selectedProjectId);
   const projects = useProjectsStore((s) => s.projects);
   const [resizing, setResizing] = useState(false);
@@ -111,23 +112,35 @@ function RootLayout() {
   }, [router]);
 
   // Warm the selected provider so the first turn does not pay the 5–13 s CLI
-  // cold start. Only provider changes trigger this: project switches must not
-  // spawn agents (a cold Codex start on every project click looked like a hang).
+  // cold start. Only an explicit provider pick triggers this: restoring a
+  // thread's provider or switching projects must not spawn agents (a cold
+  // Codex start on every project click looked like a hang).
   const projectRoot = projects.find((project) => project.id === selectedProjectId)?.rootPath;
   const projectRootRef = useRef(projectRoot);
   projectRootRef.current = projectRoot;
   const warmedInstanceRef = useRef("");
+  const prevWarmupGenRef = useRef(0);
   useEffect(() => {
-    if (!isTauri() || !selectedInstanceId) return;
+    if (
+      !isTauri() ||
+      !selectedInstanceId ||
+      warmupGeneration === 0 ||
+      warmupGeneration === prevWarmupGenRef.current
+    ) {
+      return;
+    }
+    prevWarmupGenRef.current = warmupGeneration;
     if (warmedInstanceRef.current === selectedInstanceId) return;
     const timer = window.setTimeout(() => {
       warmedInstanceRef.current = selectedInstanceId;
-      void providersWarmup(selectedInstanceId, projectRootRef.current ?? null).catch(() => {
+      // A projectless thread warms in its real workspace, not a null root.
+      const workspace = projectRootRef.current ?? activeWorkspaceRoot();
+      void providersWarmup(selectedInstanceId, workspace).catch(() => {
         warmedInstanceRef.current = "";
       });
     }, 700);
     return () => window.clearTimeout(timer);
-  }, [selectedInstanceId]);
+  }, [selectedInstanceId, warmupGeneration]);
   useEffect(() => {
     void hydrateLayout();
     if (!isTauri()) return;
@@ -140,6 +153,9 @@ function RootLayout() {
   // in the background and let Settings show the cached result instantly.
   useEffect(() => {
     if (!isTauri()) return;
+    // A restored instance list is already the truth; re-listing on mount only
+    // resets the selected provider.
+    if (useUiStore.getState().instances.length > 0) return;
     let cancelled = false;
     void (async () => {
       await useUiStore

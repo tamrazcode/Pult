@@ -62,6 +62,8 @@ export interface GitThreadState {
   reviewed: Record<string, string>;
   /** Hidden checkpoint run ids, oldest first. */
   checkpoints: string[];
+  /** The checkpoint list has been fetched for this cached thread state. */
+  checkpointsLoaded?: boolean;
   /** Historical turn diff currently inspected; null shows the worktree. */
   activeCheckpoint: ActiveCheckpointState | null;
   /** Checkpoint run id whose worktree restore is in flight. */
@@ -83,7 +85,7 @@ interface GitStore {
   setCommitMessage: (threadId: string, message: string) => void;
   toggleReviewed: (threadId: string, path: string, patchHash: string) => void;
   loadFileDiff: (threadId: string, path: string) => Promise<void>;
-  loadCheckpoints: (threadId: string) => Promise<void>;
+  loadCheckpoints: (threadId: string, opts?: { force?: boolean }) => Promise<void>;
   viewCheckpointDiff: (threadId: string, runId: string) => Promise<void>;
   loadCheckpointFileDiff: (threadId: string, runId: string, path: string) => Promise<void>;
   clearCheckpointView: (threadId: string) => void;
@@ -115,6 +117,7 @@ function emptyState(): GitThreadState {
     prUrl: null,
     reviewed: {},
     checkpoints: [],
+    checkpointsLoaded: false,
     activeCheckpoint: null,
     restoringCheckpoint: null,
     /** Safety checkpoint of the files replaced by the last rollback. */
@@ -135,6 +138,9 @@ let ghInFlight: Promise<void> | null = null;
 
 /** Guards a checkpoint view against a clear/switch while its diff loads. */
 const viewSeqByThread = new Map<string, number>();
+
+/** Guards a status/diff refresh against a newer one or a cleared thread. */
+const refreshSeqByThread = new Map<string, number>();
 
 /** Debounced refresh — file_changed events arrive per write mid-turn. */
 export function scheduleGitRefresh(threadId: string, delayMs = 600): void {
@@ -157,6 +163,8 @@ export const useGitStore = create<GitStore>((set, get) => ({
   prHistory: [],
 
   refresh: async (threadId) => {
+    const seq = (refreshSeqByThread.get(threadId) ?? 0) + 1;
+    refreshSeqByThread.set(threadId, seq);
     set((s) => ({
       byThread: {
         ...s.byThread,
@@ -165,6 +173,7 @@ export const useGitStore = create<GitStore>((set, get) => ({
     }));
     try {
       const [status, diff] = await Promise.all([gitStatus(threadId), gitDiffSummary(threadId)]);
+      if (refreshSeqByThread.get(threadId) !== seq) return;
       set((s) => {
         const prev = s.byThread[threadId] ?? emptyState();
         const hashes = new Map(diff.files.map((file) => [file.path, file.patchHash]));
@@ -194,6 +203,7 @@ export const useGitStore = create<GitStore>((set, get) => ({
         };
       });
     } catch (err) {
+      if (refreshSeqByThread.get(threadId) !== seq) return;
       const notRepo = isIpcError(err) && err.code === "git.not_a_repo";
       set((s) => ({
         byThread: {
@@ -410,7 +420,9 @@ export const useGitStore = create<GitStore>((set, get) => ({
     }
   },
 
-  loadCheckpoints: async (threadId) => {
+  loadCheckpoints: async (threadId, opts) => {
+    // A cached thread state keeps its list; only an explicit force re-reads.
+    if (!opts?.force && get().byThread[threadId]?.checkpointsLoaded) return;
     try {
       const checkpoints = await gitCheckpointsList(threadId);
       set((s) => ({
@@ -419,6 +431,7 @@ export const useGitStore = create<GitStore>((set, get) => ({
           [threadId]: {
             ...(s.byThread[threadId] ?? emptyState()),
             checkpoints: Array.isArray(checkpoints) ? checkpoints : [],
+            checkpointsLoaded: true,
           },
         },
       }));
@@ -609,7 +622,10 @@ export const useGitStore = create<GitStore>((set, get) => ({
           },
         };
       });
-      await Promise.all([get().refresh(threadId), get().loadCheckpoints(threadId)]);
+      await Promise.all([
+        get().refresh(threadId),
+        get().loadCheckpoints(threadId, { force: true }),
+      ]);
       return true;
     } catch (err) {
       set((s) => ({
@@ -646,7 +662,10 @@ export const useGitStore = create<GitStore>((set, get) => ({
           },
         };
       });
-      await Promise.all([get().refresh(threadId), get().loadCheckpoints(threadId)]);
+      await Promise.all([
+        get().refresh(threadId),
+        get().loadCheckpoints(threadId, { force: true }),
+      ]);
       return true;
     } catch (err) {
       set((s) => ({
@@ -722,6 +741,8 @@ export const useGitStore = create<GitStore>((set, get) => ({
   },
 
   clearThread: (threadId) => {
+    // Invalidate any in-flight refresh so it cannot resurrect byThread[threadId].
+    refreshSeqByThread.set(threadId, (refreshSeqByThread.get(threadId) ?? 0) + 1);
     const timer = debounceTimers.get(threadId);
     if (timer !== undefined) {
       clearTimeout(timer);
