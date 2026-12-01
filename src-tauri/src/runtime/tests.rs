@@ -284,7 +284,9 @@ fn seed_child_task(
     permission_mode: &str,
 ) {
     store.create_thread(&thread_record(parent_id)).unwrap();
-    store.create_run(&run_record(run_id, parent_id, "finished")).unwrap();
+    store
+        .create_run(&run_record(run_id, parent_id, "finished"))
+        .unwrap();
     let mut child = thread_record(child_id);
     child.parent_thread_id = Some(parent_id.to_string());
     child.parent_run_id = Some(run_id.to_string());
@@ -547,7 +549,14 @@ async fn delegation_always_inherits_the_parent_permission_mode() {
 fn a_child_keeps_its_permission_ceiling_across_a_restart() {
     use crate::runtime::permissions::PermissionMode;
     let store = Arc::new(Store::open_in_memory().unwrap());
-    seed_child_task(&store, "th-parent-mode", "run-parent-mode", "th-child-mode", "task-mode", "supervised");
+    seed_child_task(
+        &store,
+        "th-parent-mode",
+        "run-parent-mode",
+        "th-child-mode",
+        "task-mode",
+        "supervised",
+    );
 
     let (first, _sink) = runtime_over(Arc::clone(&store));
     first
@@ -578,7 +587,14 @@ async fn a_notified_task_does_not_wake_the_parent_after_restart() {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let (runtime, _sink) = runtime_over(Arc::clone(&store));
     runtime.attach_orchestrator();
-    seed_child_task(&store, "th-awake", "run-awake", "th-awake-child", "task-awake", "supervised");
+    seed_child_task(
+        &store,
+        "th-awake",
+        "run-awake",
+        "th-awake-child",
+        "task-awake",
+        "supervised",
+    );
     complete_task(&store, "task-awake", "already delivered");
     store
         .mark_delegated_tasks_notified(&["task-awake".to_string()], crate::events::now_millis())
@@ -678,6 +694,68 @@ async fn a_background_command_wakes_the_idle_thread_exactly_once() {
         2,
         "one background result must produce exactly one wake run"
     );
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test]
+async fn an_armed_terminal_wakes_the_idle_thread_exactly_once() {
+    let (runtime, _sink) = mock_runtime();
+    runtime.attach_orchestrator();
+    let workspace = std::env::temp_dir().join(format!(
+        "pult-term-wake-{}-{}",
+        std::process::id(),
+        crate::events::now_millis()
+    ));
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut thread = thread_record("th-term-wake");
+    thread.workspace = Some(workspace.to_string_lossy().into_owned());
+    runtime.store().create_thread(&thread).unwrap();
+    runtime
+        .store()
+        .create_run(&run_record("run-term-parent", "th-term-wake", "finished"))
+        .unwrap();
+
+    let terminals = runtime.terminals();
+    let token = terminals.new_owner_token();
+    #[cfg(windows)]
+    let (program, args) = (
+        "cmd",
+        vec!["/c".to_string(), "ping -n 2 127.0.0.1 >nul".to_string()],
+    );
+    #[cfg(not(windows))]
+    let (program, args) = ("sh", vec!["-c".to_string(), "sleep 1".to_string()]);
+    let created = terminals
+        .create(
+            &token,
+            program,
+            &args,
+            None,
+            &[],
+            None,
+            Some(super::terminals::TerminalWakeOwner {
+                thread_id: "th-term-wake".to_string(),
+                run_id: "run-term-parent".to_string(),
+                instance_id: "mock".to_string(),
+            }),
+        )
+        .expect("terminal created");
+    let terminal_id = created["terminalId"].as_str().unwrap().to_string();
+
+    // The run is already finished: this terminal outlived it, so its exit is
+    // the only thing that can wake the thread.
+    terminals.arm_after_run("run-term-parent", false);
+    wait_for(Duration::from_secs(10), || {
+        runtime.store().list_runs("th-term-wake").unwrap().len() >= 2
+    })
+    .await;
+    // The wake run is active now: a second idle check must not add another.
+    runtime.orchestrator.wake_parent_if_idle("th-term-wake");
+    assert_eq!(
+        runtime.store().list_runs("th-term-wake").unwrap().len(),
+        2,
+        "one terminal completion must produce exactly one wake run"
+    );
+    terminals.release(&terminal_id, &token).ok();
     let _ = std::fs::remove_dir_all(&workspace);
 }
 
@@ -806,7 +884,14 @@ async fn a_pending_task_result_wakes_the_parent_after_restart() {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let (runtime, _sink) = runtime_over(Arc::clone(&store));
     runtime.attach_orchestrator();
-    seed_child_task(&store, "th-pending", "run-pending", "th-pending-child", "task-pending", "supervised");
+    seed_child_task(
+        &store,
+        "th-pending",
+        "run-pending",
+        "th-pending-child",
+        "task-pending",
+        "supervised",
+    );
     complete_task(&store, "task-pending", "fresh result");
     drop(runtime);
 
@@ -814,7 +899,11 @@ async fn a_pending_task_result_wakes_the_parent_after_restart() {
     restarted.attach_orchestrator();
     restarted.orchestrator.wake_parent_if_idle("th-pending");
     let runs = store.list_runs("th-pending").unwrap();
-    assert_eq!(runs.len(), 2, "an undelivered result still wakes the parent");
+    assert_eq!(
+        runs.len(),
+        2,
+        "an undelivered result still wakes the parent"
+    );
     assert!(
         store
             .get_delegated_task("task-pending")
@@ -1163,7 +1252,10 @@ async fn queue_auto_dispatch_failure_keeps_the_message() {
     assert_eq!(error["threadId"], thread.id);
     assert_eq!(error["queueId"], "q-fail");
     assert!(
-        error["message"].as_str().unwrap_or_default().contains("missing-instance"),
+        error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("missing-instance"),
         "the reason must name the failed instance; got {error:?}"
     );
 }
@@ -1202,7 +1294,9 @@ async fn stop_between_run_started_and_spawn_prevents_the_prompt() {
     };
     assert!(!registered, "the run must still be before RunState");
 
-    runtime.cancel(&run.id).expect("early Stop must be accepted");
+    runtime
+        .cancel(&run.id)
+        .expect("early Stop must be accepted");
     runtime
         .cancel_with_force(&run.id, true)
         .expect("a repeated Stop reports the same state");
@@ -1761,10 +1855,8 @@ async fn reject_once_round_trip_completes_the_turn() {
 #[tokio::test]
 async fn a_duplicate_approval_answer_is_rejected_as_expired() {
     let _env = env_lock();
-    let sandbox = std::env::temp_dir().join(format!(
-        "pult-m3-expired-{}",
-        crate::events::now_millis()
-    ));
+    let sandbox =
+        std::env::temp_dir().join(format!("pult-m3-expired-{}", crate::events::now_millis()));
     let _ = std::fs::remove_dir_all(&sandbox);
     std::fs::create_dir_all(&sandbox).unwrap();
     std::env::set_var("PULT_MOCK_AGENT", fixture_path());
@@ -1774,7 +1866,14 @@ async fn a_duplicate_approval_answer_is_rejected_as_expired() {
     let thread = thread_record("th-expired-answer");
     runtime.store().create_thread(&thread).unwrap();
     let outcome = runtime
-        .send(&thread, "hello mock", &[], "mock", None, &Default::default())
+        .send(
+            &thread,
+            "hello mock",
+            &[],
+            "mock",
+            None,
+            &Default::default(),
+        )
         .expect("send");
     let run = outcome.run.expect("run");
 
@@ -3505,7 +3604,13 @@ fn clear_stale_provider_config_keeps_only_values_the_new_instance_advertises() {
         .merge_desired_config("th", &seed)
         .expect("seed desired config");
 
-    runtime.cache_capabilities("inst-b", &AgentCapabilities::default(), false, vec![], vec![]);
+    runtime.cache_capabilities(
+        "inst-b",
+        &AgentCapabilities::default(),
+        false,
+        vec![],
+        vec![],
+    );
     runtime.update_cached_config_options(
         "inst-b",
         vec![
@@ -3760,10 +3865,8 @@ fn steer_fixture(
     String,
 ) {
     let _env = env_lock();
-    let sandbox = std::env::temp_dir().join(format!(
-        "pult-steer-{tag}-{}",
-        crate::events::now_millis()
-    ));
+    let sandbox =
+        std::env::temp_dir().join(format!("pult-steer-{tag}-{}", crate::events::now_millis()));
     let _ = std::fs::remove_dir_all(&sandbox);
     std::fs::create_dir_all(&sandbox).unwrap();
     std::env::set_var("PULT_MOCK_AGENT", fixture_path());
@@ -3876,7 +3979,9 @@ async fn steer_with_live_steering_injects_without_cancelling_active_run() {
     let all = runtime.store().load_thread_events(&thread_id).unwrap();
     let persisted = all
         .iter()
-        .filter(|e| matches!(&e.kind, EventKind::UserMessage { text, .. } if text == "steered item"))
+        .filter(
+            |e| matches!(&e.kind, EventKind::UserMessage { text, .. } if text == "steered item"),
+        )
         .count();
     assert_eq!(persisted, 1, "the steering bubble must be persisted once");
 
@@ -4110,7 +4215,7 @@ async fn terminal_without_cwd_runs_in_thread_workspace_including_spaces() {
         meta: None,
     };
 
-    let created = super::handle_terminal_create(&registry, &owner, &canonical_root, &params)
+    let created = super::handle_terminal_create(&registry, &owner, &canonical_root, &params, None)
         .expect("terminal created");
     let terminal_id = created["terminalId"]
         .as_str()
@@ -5218,10 +5323,22 @@ fn sandbox_write_caps_oversized_diff() {
     ));
     std::fs::create_dir_all(&root).unwrap();
     let target = root.join("big.txt");
-    let old: String = (0..18_000).map(|i| format!("old-line-{i:06}
-")).collect();
-    let new: String = (0..18_000).map(|i| format!("new-line-{i:06}
-")).collect();
+    let old: String = (0..18_000)
+        .map(|i| {
+            format!(
+                "old-line-{i:06}
+"
+            )
+        })
+        .collect();
+    let new: String = (0..18_000)
+        .map(|i| {
+            format!(
+                "new-line-{i:06}
+"
+            )
+        })
+        .collect();
     std::fs::write(&target, &old).unwrap();
     let params = crate::protocol::types::WriteTextFileParams {
         session_id: "s1".into(),
@@ -5258,7 +5375,10 @@ async fn set_instances_drops_warm_conn_and_rejects_inflight_warmup_with_old_conf
     let (runtime, _sink) = mock_runtime();
     let ws = sandbox.to_string_lossy().into_owned();
 
-    runtime.warmup("mock", Some(&ws)).await.expect("initial warmup");
+    runtime
+        .warmup("mock", Some(&ws))
+        .await
+        .expect("initial warmup");
     assert!(
         runtime.inner.lock().unwrap().warm.contains_key("mock"),
         "warmup must populate warm map"
@@ -5266,14 +5386,18 @@ async fn set_instances_drops_warm_conn_and_rejects_inflight_warmup_with_old_conf
 
     let mut updated = crate::config::mock_spec();
     updated.display_name = "Mock v2".to_string();
-    runtime.set_instances(vec![updated]).expect("set_instances v2");
+    runtime
+        .set_instances(vec![updated])
+        .expect("set_instances v2");
     assert!(
         !runtime.inner.lock().unwrap().warm.contains_key("mock"),
         "set_instances must clear stale warm connection"
     );
 
     let slow_spec = mock_spec_with_env(&[("MOCK_INIT_DELAY_MS", "600")]);
-    runtime.set_instances(vec![slow_spec]).expect("set_instances slow");
+    runtime
+        .set_instances(vec![slow_spec])
+        .expect("set_instances slow");
 
     let rt_clone = Arc::clone(&runtime);
     let ws_clone = ws.clone();
@@ -5286,7 +5410,9 @@ async fn set_instances_drops_warm_conn_and_rejects_inflight_warmup_with_old_conf
 
     let mut fast_spec = crate::config::mock_spec();
     fast_spec.display_name = "Mock v3".to_string();
-    runtime.set_instances(vec![fast_spec]).expect("set_instances v3");
+    runtime
+        .set_instances(vec![fast_spec])
+        .expect("set_instances v3");
 
     let _ = warm_task.await.expect("warm task join");
     assert!(
@@ -5301,7 +5427,10 @@ async fn set_instances_drops_warm_conn_and_rejects_inflight_warmup_with_old_conf
 #[test]
 fn emit_run_events_includes_thread_id_on_payload() {
     let (runtime, sink) = mock_runtime();
-    runtime.store().create_thread(&thread_record("th-evt-id")).unwrap();
+    runtime
+        .store()
+        .create_thread(&thread_record("th-evt-id"))
+        .unwrap();
     runtime
         .store()
         .create_run(&run_record("run-evt-id", "th-evt-id", "running"))

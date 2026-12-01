@@ -506,6 +506,8 @@ impl AgentRuntime {
     /// the runtime is behind an `Arc`.
     pub fn attach_orchestrator(self: &Arc<Self>) {
         self.orchestrator.attach(self);
+        self.terminals()
+            .attach_wake(Arc::downgrade(&self.orchestrator));
     }
 
     /// Drops the upstream connection and every agent token after a custom MCP
@@ -529,6 +531,11 @@ impl AgentRuntime {
     /// User PTY terminal registry (M5 terminal panel).
     pub fn ptys(&self) -> Arc<crate::runtime::ptys::PtyRegistry> {
         Arc::clone(&self.inner.lock().expect("runtime lock poisoned").ptys)
+    }
+
+    /// ACP client terminals the agent runs through Pult.
+    pub fn terminals(&self) -> Arc<TerminalRegistry> {
+        Arc::clone(&self.inner.lock().expect("runtime lock poisoned").terminals)
     }
 
     pub fn store(&self) -> &Arc<Store> {

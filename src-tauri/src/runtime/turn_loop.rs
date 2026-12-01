@@ -445,6 +445,7 @@ pub(super) fn handle_terminal_create(
     owner_token: &str,
     root: &Path,
     params: &CreateTerminalParams,
+    wake_owner: Option<super::terminals::TerminalWakeOwner>,
 ) -> ClientReply {
     // No cwd means "the project": inheriting the app's cwd would run the tool
     // outside the user's workspace.
@@ -464,6 +465,7 @@ pub(super) fn handle_terminal_create(
         Some(&cwd),
         &env,
         params.output_byte_limit,
+        wake_owner,
     )
 }
 
@@ -1169,6 +1171,11 @@ async fn run_turn(task: RunTask) -> Result<(), crate::PultError> {
                                     &owner_token,
                                     &root,
                                     &params,
+                                    Some(super::terminals::TerminalWakeOwner {
+                                        thread_id: thread_id.clone(),
+                                        run_id: run_id.clone(),
+                                        instance_id: instance_id.clone(),
+                                    }),
                                 );
                                 let _ = conn.respond_client(request_id, reply).await;
                             }
@@ -2093,6 +2100,9 @@ impl AgentRuntime {
         if let Ok(thread) = self.store.get_thread(thread_id) {
             self.checkpoint_turn(&thread, run_id).await;
         }
+        // ACP terminals that outlived this run wake the thread on exit.
+        self.terminals()
+            .arm_after_run(run_id, stop_reason == "cancelled");
         let deleting = {
             let mut guard = self.inner.lock().expect("runtime lock poisoned");
             guard.runs.remove(run_id);

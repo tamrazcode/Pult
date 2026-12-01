@@ -5,18 +5,53 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 
+use crate::orchestrator::engine::OrchestratorEngine;
 use crate::protocol::jsonrpc::{RpcError, ERR_INTERNAL, ERR_RESOURCE_NOT_FOUND};
 use crate::protocol::types::{TerminalExitStatus, TerminalOutputResult};
 
 /// Default retained output when the agent did not cap it.
 const DEFAULT_RING_BYTES: u64 = 1 << 20; // 1 MiB
 
+/// Run that created an ACP terminal; a terminal that outlives that run can
+/// wake the idle thread when it exits.
+#[derive(Clone, Debug)]
+pub struct TerminalWakeOwner {
+    pub thread_id: String,
+    pub run_id: String,
+    pub instance_id: String,
+}
+
+/// Observable completion of an armed terminal, waiting for the wake engine.
+#[derive(Clone, Debug)]
+pub struct TerminalCompletion {
+    pub terminal_id: String,
+    pub thread_id: String,
+    pub instance_id: String,
+    pub exit_code: Option<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WakeState {
+    /// Created; the creating run has not finalized yet.
+    Idle,
+    /// Creating run finalized while the terminal was still running.
+    Armed,
+    /// Exited while armed; the engine may deliver it.
+    Pending,
+    /// The engine delivered (or deliberately dropped) the completion.
+    Delivered,
+    /// The agent or the user killed/released it; never wake.
+    Suppressed,
+}
+
 struct TerminalState {
+    terminal_id: String,
     child: Child,
     /// Connection that created this terminal: released when that agent goes
     /// away. A token, not the ACP session id — two processes may collide.
@@ -29,6 +64,8 @@ struct TerminalState {
     exit: Option<TerminalExitStatus>,
     /// Pipe pumps still running; the exit is only final once they drained.
     pipes_left: usize,
+    wake_owner: Option<TerminalWakeOwner>,
+    wake_state: WakeState,
 }
 
 type SharedState = Arc<Mutex<TerminalState>>;
@@ -39,6 +76,8 @@ pub struct TerminalRegistry {
     inner: Mutex<HashMap<String, SharedState>>,
     next_id: std::sync::atomic::AtomicU64,
     next_owner: std::sync::atomic::AtomicU64,
+    /// Set once the runtime exists; the observer retries through it.
+    wake_target: Mutex<Option<Weak<OrchestratorEngine>>>,
 }
 
 /// Typed failure for terminal operations (JSON-RPC `-32002`-style resource
@@ -57,6 +96,76 @@ fn hide_console(cmd: &mut Command) {
 fn hide_console(_cmd: &mut Command) {}
 
 impl TerminalRegistry {
+    /// Connects the registry to the wake engine (once, at boot).
+    pub fn attach_wake(&self, engine: Weak<OrchestratorEngine>) {
+        *self.wake_target.lock().expect("terminal wake lock") = Some(engine);
+    }
+
+    /// Arms terminals that were still running when their creating run ended.
+    /// Terminals that already exited (the agent waited for them) and terminals
+    /// of a cancelled run never wake.
+    pub fn arm_after_run(&self, run_id: &str, cancelled: bool) {
+        let states: Vec<SharedState> = {
+            let registry = self.inner.lock().expect("terminal registry lock");
+            registry.values().cloned().collect()
+        };
+        for state in states {
+            let mut entry = state.lock().expect("terminal lock");
+            if entry.wake_owner.as_ref().map(|owner| owner.run_id.as_str()) != Some(run_id) {
+                continue;
+            }
+            if entry.wake_state != WakeState::Idle {
+                continue;
+            }
+            entry.wake_state = if cancelled || poll_exit(&mut entry).is_some() {
+                WakeState::Suppressed
+            } else {
+                WakeState::Armed
+            };
+        }
+    }
+
+    /// Armed terminals that finished and have not been delivered yet.
+    pub fn finished_unnotified(&self, thread_id: &str) -> Vec<TerminalCompletion> {
+        let registry = self.inner.lock().expect("terminal registry lock");
+        let mut out = Vec::new();
+        for state in registry.values() {
+            let entry = state.lock().expect("terminal lock");
+            if entry.wake_state != WakeState::Pending {
+                continue;
+            }
+            let Some(owner) = &entry.wake_owner else {
+                continue;
+            };
+            if owner.thread_id != thread_id {
+                continue;
+            }
+            out.push(TerminalCompletion {
+                terminal_id: entry.terminal_id.clone(),
+                thread_id: owner.thread_id.clone(),
+                instance_id: owner.instance_id.clone(),
+                exit_code: entry.exit.as_ref().and_then(|exit| exit.exit_code),
+            });
+        }
+        out
+    }
+
+    /// Delivers/drops terminal completions; a delivered one never wakes again.
+    pub fn mark_notified(&self, terminal_ids: &[String]) {
+        if terminal_ids.is_empty() {
+            return;
+        }
+        let registry = self.inner.lock().expect("terminal registry lock");
+        for id in terminal_ids {
+            if let Some(state) = registry.get(id) {
+                let mut entry = state.lock().expect("terminal lock");
+                if entry.wake_state == WakeState::Pending {
+                    entry.wake_state = WakeState::Delivered;
+                }
+            }
+        }
+    }
+
     /// Mints a token that owns the terminals of one live agent connection.
     /// Unique per connection even when remote ACP session ids collide.
     pub fn new_owner_token(&self) -> String {
@@ -70,6 +179,7 @@ impl TerminalRegistry {
 
     /// Spawns the process and starts pumping output into the ring. `cwd` is
     /// sandbox-checked by the caller.
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         &self,
         owner_token: &str,
@@ -78,6 +188,7 @@ impl TerminalRegistry {
         cwd: Option<&PathBuf>,
         env: &[(String, String)],
         byte_cap: Option<u64>,
+        wake_owner: Option<TerminalWakeOwner>,
     ) -> crate::drivers::acp::ClientReply {
         let mut cmd = Command::new(command);
         hide_console(&mut cmd);
@@ -113,6 +224,7 @@ impl TerminalRegistry {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         let state: SharedState = Arc::new(Mutex::new(TerminalState {
+            terminal_id: terminal_id.clone(),
             child,
             owner_token: owner_token.to_string(),
             buffer: Vec::new(),
@@ -120,6 +232,8 @@ impl TerminalRegistry {
             byte_cap: cap,
             exit: None,
             pipes_left: 0,
+            wake_owner,
+            wake_state: WakeState::Idle,
         }));
 
         // Two pumps fold stdout+stderr into one ring; pipes are taken before
@@ -158,10 +272,15 @@ impl TerminalRegistry {
             }
         }
 
+        let has_owner = state.lock().expect("terminal lock").wake_owner.is_some();
         self.inner
             .lock()
             .expect("terminal registry lock")
-            .insert(terminal_id.clone(), state);
+            .insert(terminal_id.clone(), state.clone());
+        if has_owner {
+            let wake_target = self.wake_target.lock().expect("terminal wake lock").clone();
+            spawn_terminal_observer(Arc::downgrade(&state), wake_target);
+        }
         Ok(
             serde_json::to_value(crate::protocol::types::CreateTerminalResult { terminal_id })
                 .unwrap_or_default(),
@@ -247,6 +366,7 @@ impl TerminalRegistry {
             return term_error(format!("unknown terminal: {terminal_id}"));
         };
         let mut guard = state.lock().expect("terminal lock");
+        guard.wake_state = WakeState::Suppressed;
         stop_child(&mut guard.child);
         Ok(serde_json::json!({}))
     }
@@ -273,6 +393,7 @@ impl TerminalRegistry {
                 // Stop after the registry lock is released: the scoped kill
                 // spawns a helper and must not stall other terminals.
                 let mut entry = state.lock().expect("terminal lock");
+                entry.wake_state = WakeState::Suppressed;
                 stop_child(&mut entry.child);
                 Ok(serde_json::json!({}))
             }
@@ -297,6 +418,7 @@ impl TerminalRegistry {
         };
         for state in states {
             let mut entry = state.lock().expect("terminal lock");
+            entry.wake_state = WakeState::Suppressed;
             stop_child(&mut entry.child);
         }
     }
@@ -311,6 +433,7 @@ impl TerminalRegistry {
         };
         for state in &states {
             let mut entry = state.lock().expect("terminal lock");
+            entry.wake_state = WakeState::Suppressed;
             stop_child(&mut entry.child);
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -330,6 +453,50 @@ fn stop_child(child: &mut Child) {
         kill_group(pid);
     }
     let _ = child.start_kill();
+}
+
+/// Watches an armed terminal without the agent polling it. The state lock is
+/// never held across the wake call; the engine re-checks idle/queue under its
+/// own wake lock.
+fn spawn_terminal_observer(
+    state: Weak<Mutex<TerminalState>>,
+    wake_target: Option<Weak<OrchestratorEngine>>,
+) {
+    tokio::spawn(async move {
+        let mut exit_seen: Option<Instant> = None;
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let Some(shared) = state.upgrade() else {
+                return;
+            };
+            let completion = {
+                let mut entry = shared.lock().expect("terminal lock");
+                match entry.wake_state {
+                    WakeState::Suppressed | WakeState::Delivered | WakeState::Pending => return,
+                    WakeState::Idle => None,
+                    WakeState::Armed => match poll_exit(&mut entry) {
+                        Some(_) => {
+                            let seen = *exit_seen.get_or_insert_with(Instant::now);
+                            if entry.pipes_left > 0 && seen.elapsed() < Duration::from_secs(2) {
+                                None
+                            } else {
+                                entry.wake_state = WakeState::Pending;
+                                entry.wake_owner.clone()
+                            }
+                        }
+                        None => None,
+                    },
+                }
+            }; // lock released before waking
+            drop(shared);
+            if let Some(owner) = completion {
+                if let Some(engine) = wake_target.as_ref().and_then(Weak::upgrade) {
+                    engine.wake_parent_if_idle(&owner.thread_id);
+                }
+                return;
+            }
+        }
+    });
 }
 
 /// Shared-deadline reap wait; the state lock is dropped around every sleep so
@@ -400,6 +567,7 @@ mod tests {
         let mut cmd = Command::new(program);
         hide_console(&mut cmd);
         TerminalState {
+            terminal_id: "term-test".to_string(),
             child: {
                 let mut cmd = cmd;
                 cmd.args(args);
@@ -413,6 +581,8 @@ mod tests {
             byte_cap: cap,
             exit: None,
             pipes_left: 0,
+            wake_owner: None,
+            wake_state: WakeState::Idle,
         }
     }
 
@@ -454,6 +624,7 @@ mod tests {
                 None,
                 &[],
                 None,
+                None,
             )
             .expect("terminal created");
         let id = created["terminalId"].as_str().unwrap();
@@ -479,7 +650,7 @@ mod tests {
         #[cfg(not(windows))]
         let (program, args) = ("sh", vec!["-c".into(), "echo hi".into()]);
         let created = registry
-            .create(&owner, program, &args, None, &[], None)
+            .create(&owner, program, &args, None, &[], None, None)
             .expect("terminal created");
         let terminal_id = created["terminalId"]
             .as_str()
@@ -524,7 +695,7 @@ mod tests {
         let (program, args) = ("sh", vec!["-c".into(), "sleep 10".into()]);
         let make = |owner: &str| {
             registry
-                .create(owner, program, &args, None, &[], None)
+                .create(owner, program, &args, None, &[], None, None)
                 .expect("terminal created")["terminalId"]
                 .as_str()
                 .unwrap()
@@ -558,13 +729,13 @@ mod tests {
         let (cmd, args) = ("sh", vec!["-c".into(), "sleep 10".into()]);
 
         let term_a = registry
-            .create(&token_a, cmd, &args, None, &[], None)
+            .create(&token_a, cmd, &args, None, &[], None, None)
             .expect("terminal A created")["terminalId"]
             .as_str()
             .expect("terminalId A")
             .to_string();
         let term_b = registry
-            .create(&token_b, cmd, &args, None, &[], None)
+            .create(&token_b, cmd, &args, None, &[], None, None)
             .expect("terminal B created")["terminalId"]
             .as_str()
             .expect("terminalId B")
@@ -609,7 +780,7 @@ mod tests {
         let (cmd, args) = ("sh", vec!["-c".into(), "echo ok".into()]);
 
         let created = registry
-            .create(&token, cmd, &args, None, &[], None)
+            .create(&token, cmd, &args, None, &[], None, None)
             .expect("terminal created");
         let terminal_id = created["terminalId"]
             .as_str()
@@ -633,5 +804,156 @@ mod tests {
         let text = out["output"].as_str().expect("output text");
         assert!(text.contains("ok"), "expected 'ok' in output, got {text:?}");
         registry.release(&terminal_id, &token).expect("release");
+    }
+
+    fn wake_owner(run_id: &str) -> TerminalWakeOwner {
+        TerminalWakeOwner {
+            thread_id: "th-wake".to_string(),
+            run_id: run_id.to_string(),
+            instance_id: "agent".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn armed_terminal_exit_becomes_one_pending_completion() {
+        let registry = TerminalRegistry::default();
+        let token = registry.new_owner_token();
+        #[cfg(windows)]
+        let (program, args) = ("cmd", vec!["/c".into(), "ping -n 2 127.0.0.1 >nul".into()]);
+        #[cfg(not(windows))]
+        let (program, args) = ("sh", vec!["-c".into(), "sleep 1".into()]);
+        let created = registry
+            .create(
+                &token,
+                program,
+                &args,
+                None,
+                &[],
+                None,
+                Some(wake_owner("run-1")),
+            )
+            .expect("terminal created");
+        let id = created["terminalId"].as_str().unwrap().to_string();
+
+        registry.arm_after_run("run-1", false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        loop {
+            let done = registry.finished_unnotified("th-wake");
+            if !done.is_empty() {
+                assert_eq!(done.len(), 1, "one completion per terminal");
+                assert_eq!(done[0].terminal_id, id);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "armed terminal exit was never observed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        registry.mark_notified(std::slice::from_ref(&id));
+        assert!(registry.finished_unnotified("th-wake").is_empty());
+        registry.release(&id, &token).expect("release");
+    }
+
+    #[tokio::test]
+    async fn terminal_that_exited_before_arming_never_wakes() {
+        let registry = TerminalRegistry::default();
+        let token = registry.new_owner_token();
+        #[cfg(windows)]
+        let (program, args) = ("cmd", vec!["/c".into(), "echo hi".into()]);
+        #[cfg(not(windows))]
+        let (program, args) = ("sh", vec!["-c".into(), "echo hi".into()]);
+        let created = registry
+            .create(
+                &token,
+                program,
+                &args,
+                None,
+                &[],
+                None,
+                Some(wake_owner("run-1")),
+            )
+            .expect("terminal created");
+        let id = created["terminalId"].as_str().unwrap().to_string();
+        registry
+            .wait_for_exit(&id, &token)
+            .await
+            .expect("wait_for_exit");
+
+        registry.arm_after_run("run-1", false);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(registry.finished_unnotified("th-wake").is_empty());
+        registry.release(&id, &token).expect("release");
+    }
+
+    #[tokio::test]
+    async fn cancelled_run_never_wakes_its_terminals() {
+        let registry = TerminalRegistry::default();
+        let token = registry.new_owner_token();
+        #[cfg(windows)]
+        let (program, args) = ("cmd", vec!["/c".into(), "ping -n 20 127.0.0.1 >nul".into()]);
+        #[cfg(not(windows))]
+        let (program, args) = ("sh", vec!["-c".into(), "sleep 10".into()]);
+        let created = registry
+            .create(
+                &token,
+                program,
+                &args,
+                None,
+                &[],
+                None,
+                Some(wake_owner("run-1")),
+            )
+            .expect("terminal created");
+        let id = created["terminalId"].as_str().unwrap().to_string();
+        registry.arm_after_run("run-1", true);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(registry.finished_unnotified("th-wake").is_empty());
+        registry.release(&id, &token).expect("release");
+    }
+
+    #[tokio::test]
+    async fn killed_armed_terminal_never_wakes() {
+        let registry = TerminalRegistry::default();
+        let token = registry.new_owner_token();
+        #[cfg(windows)]
+        let (program, args) = ("cmd", vec!["/c".into(), "ping -n 20 127.0.0.1 >nul".into()]);
+        #[cfg(not(windows))]
+        let (program, args) = ("sh", vec!["-c".into(), "sleep 10".into()]);
+        let created = registry
+            .create(
+                &token,
+                program,
+                &args,
+                None,
+                &[],
+                None,
+                Some(wake_owner("run-1")),
+            )
+            .expect("terminal created");
+        let id = created["terminalId"].as_str().unwrap().to_string();
+        registry.arm_after_run("run-1", false);
+        registry.kill(&id, &token).expect("kill");
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(registry.finished_unnotified("th-wake").is_empty());
+        registry.release(&id, &token).expect("release");
+    }
+
+    #[tokio::test]
+    async fn terminal_without_a_wake_owner_is_ignored() {
+        let registry = TerminalRegistry::default();
+        let token = registry.new_owner_token();
+        #[cfg(windows)]
+        let (program, args) = ("cmd", vec!["/c".into(), "echo hi".into()]);
+        #[cfg(not(windows))]
+        let (program, args) = ("sh", vec!["-c".into(), "echo hi".into()]);
+        let created = registry
+            .create(&token, program, &args, None, &[], None, None)
+            .expect("terminal created");
+        let id = created["terminalId"].as_str().unwrap().to_string();
+        registry.arm_after_run("run-1", false);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(registry.finished_unnotified("th-wake").is_empty());
+        registry.release(&id, &token).expect("release");
     }
 }
