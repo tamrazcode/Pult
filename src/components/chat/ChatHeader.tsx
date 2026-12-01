@@ -7,7 +7,7 @@ import { useProjectsStore } from "../../stores/projects";
 import { useRunsStore } from "../../stores/runs";
 import { useThreadsStore } from "../../stores/threads";
 import { useUiStore } from "../../stores/ui";
-import { PanelToggleButtons, SidebarToggleButton, WindowControls } from "../layout/WindowChrome";
+import { HeaderContent } from "../layout/WindowChrome";
 import { PluginSlotHost } from "../plugins/PluginSlotHost";
 import { projectInitials, projectMonogram } from "../../lib/projectColor";
 import { useT } from "../../lib/i18n";
@@ -34,8 +34,6 @@ export function ChatHeader({ title, threadId }: { title?: string; threadId?: str
   const project = useProjectsStore((s) =>
     projectId ? s.projects.find((candidate) => candidate.id === projectId) : undefined,
   );
-  const sidebarOpen = useUiStore((s) => s.sidebarOpen);
-  const rightPanelOpen = useUiStore((s) => s.rightPanelOpen);
   const selectedInstanceId = useUiStore((s) => s.selectedInstanceId);
   const rememberedInstanceId = useUiStore((s) =>
     threadId ? s.instanceByThread[threadId] : undefined,
@@ -112,13 +110,7 @@ export function ChatHeader({ title, threadId }: { title?: string; threadId?: str
   };
 
   return (
-    <header
-      data-tauri-drag-region
-      className={`group/header relative flex h-10 shrink-0 select-none items-center gap-2 pl-4 ${
-        isTauri() && !rightPanelOpen ? "pr-[136px]" : "pr-3"
-      }`}
-    >
-      {!sidebarOpen && <SidebarToggleButton />}
+    <HeaderContent>
       {editing ? (
         <input
           autoFocus
@@ -228,8 +220,6 @@ export function ChatHeader({ title, threadId }: { title?: string; threadId?: str
           {thread?.pinned ? <PinOff size={13} /> : <Pin size={13} />}
         </button>
       )}
-      <PanelToggleButtons />
-      <WindowControls />
-    </header>
+    </HeaderContent>
   );
 }

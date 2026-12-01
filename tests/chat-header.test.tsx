@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type * as IpcModule from "../src/lib/ipc";
 import type { InstanceInfo, Project, SendOutcome, Thread } from "../src/lib/types";
 
@@ -44,6 +44,7 @@ vi.mock("@tanstack/react-router", () => ({
 }));
 
 import { ChatHeader } from "../src/components/chat/ChatHeader";
+import { AppChromeProvider, AppTopBar } from "../src/components/layout/WindowChrome";
 import { Composer } from "../src/components/chat/Composer";
 import { NewChatEmptyState } from "../src/components/chat/NewChatEmptyState";
 import { useProjectsStore } from "../src/stores/projects";
@@ -149,6 +150,36 @@ describe("ChatHeader", () => {
     expect(alphaBadge).not.toHaveClass("h-5", "w-5", "h-6", "w-6");
     expect(screen.getByText("Alpha")).toBeVisible();
     expect(screen.getByRole("heading", { name: "New thread" })).toBeVisible();
+  });
+
+  it("portals thread identity into the single app top bar", async () => {
+    const thread: Thread = {
+      id: "th-1",
+      projectId: "alpha",
+      title: "Fix parser",
+      status: "draft",
+      pinned: false,
+      createdAt: 0,
+      updatedAt: 0,
+      workspace: "C:\\work\\alpha",
+      mainRepo: "C:\\work\\alpha",
+    };
+    useProjectsStore.setState({ projects: [alpha], selectedProjectId: null, loaded: true });
+    useThreadsStore.setState({ threads: [thread], activeThreadId: "th-1", loaded: true });
+
+    const { container } = render(
+      <AppChromeProvider enabled>
+        <AppTopBar />
+        <ChatHeader threadId="th-1" />
+      </AppChromeProvider>,
+    );
+
+    const bar = container.querySelector<HTMLElement>("[data-app-top-bar]");
+    expect(bar).not.toBeNull();
+    expect(await within(bar!).findByRole("heading", { name: "Fix parser" })).toBeVisible();
+    expect(bar!.querySelector("[data-project-badge]")).toBeTruthy();
+    expect(within(bar!).getByRole("button", { name: "Rename thread" })).toBeVisible();
+    expect(container.querySelectorAll("header")).toHaveLength(1);
   });
 
   it("does not render workspace folder input or isolated worktree checkbox on /chat", () => {

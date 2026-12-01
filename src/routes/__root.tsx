@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Outlet, createRootRoute, useRouter, useRouterState } from "@tanstack/react-router";
 import { Sidebar } from "../components/layout/Sidebar";
+import { AppChromeProvider, AppTopBar, WindowControls } from "../components/layout/WindowChrome";
 import { BottomTerminalDrawer } from "../components/terminal/BottomTerminalDrawer";
 import { RightPanel } from "../components/layout/RightPanel";
 import { ElicitationModal } from "../components/chat/ElicitationModal";
@@ -443,106 +444,114 @@ function RootLayout() {
   };
 
   return (
-    <div
-      className={`relative flex h-screen flex-col overflow-hidden text-text-primary ${
-        onboarding ? "bg-canvas" : "bg-shell"
-      }`}
-      onContextMenu={openContextMenu}
-    >
+    <AppChromeProvider enabled={!onboarding}>
       <div
-        className={`flex min-h-0 flex-1 ${
-          onboarding ? "" : `py-2 pr-2 ${sidebarOpen ? "" : "pl-2"}`
+        className={`relative flex h-screen flex-col overflow-hidden text-text-primary ${
+          onboarding ? "bg-canvas" : "bg-shell"
         }`}
+        onContextMenu={openContextMenu}
       >
         <div
-          aria-hidden={!sidebarOpen || onboarding}
-          className={`shrink-0 overflow-hidden ${
-            resizing ? "" : "transition-[width] duration-200 ease-out"
-          } ${sidebarOpen && !onboarding ? "" : "pointer-events-none"}`}
-          style={{ width: sidebarOpen && !onboarding ? sidebarWidth : 0 }}
+          className={`flex min-h-0 flex-1 ${
+            onboarding ? "" : `py-2 pr-2 ${sidebarOpen ? "" : "pl-2"}`
+          }`}
         >
-          <Sidebar width={sidebarWidth} />
-        </div>
-        {sidebarOpen && !onboarding && (
-          <ResizeHandle
-            label={t("common.sidebarWidth")}
-            value={sidebarWidth}
-            min={220}
-            max={480}
-            side="right"
-            onResize={setSidebarWidth}
-            onCommit={(w) => setSidebarWidth(w, true)}
-            onDragChange={setResizing}
-          />
-        )}
-        <main className="flex min-h-0 min-w-0 flex-1 flex-col gap-2">
           <div
-            data-bento-main
-            className={
-              onboarding
-                ? "flex min-h-0 flex-1 flex-col"
-                : "bento-island flex min-h-0 flex-1 flex-col"
-            }
+            aria-hidden={!sidebarOpen || onboarding}
+            className={`shrink-0 overflow-hidden ${
+              resizing ? "" : "transition-[width] duration-200 ease-out"
+            } ${sidebarOpen && !onboarding ? "" : "pointer-events-none"}`}
+            style={{ width: sidebarOpen && !onboarding ? sidebarWidth : 0 }}
           >
-            <Outlet />
+            <Sidebar width={sidebarWidth} />
           </div>
-          {!onboarding && <BottomTerminalDrawer threadId={activeThreadId} />}
-        </main>
-        {rightPanelOpen && !onboarding && (
-          <ResizeHandle
-            label={t("common.rightPanelWidth")}
-            value={rightPanelWidth}
-            min={300}
-            max={720}
-            side="left"
-            onResize={setRightPanelWidth}
-            onCommit={(w) => setRightPanelWidth(w, true)}
-            onDragChange={setResizing}
+          {sidebarOpen && !onboarding && (
+            <ResizeHandle
+              label={t("common.sidebarWidth")}
+              value={sidebarWidth}
+              min={220}
+              max={480}
+              side="right"
+              onResize={setSidebarWidth}
+              onCommit={(w) => setSidebarWidth(w, true)}
+              onDragChange={setResizing}
+            />
+          )}
+          <main className="flex min-h-0 min-w-0 flex-1 flex-col gap-2">
+            {!onboarding && <AppTopBar />}
+            <div
+              data-bento-main
+              className={
+                onboarding
+                  ? "flex min-h-0 flex-1 flex-col"
+                  : "bento-island flex min-h-0 flex-1 flex-col"
+              }
+            >
+              <Outlet />
+            </div>
+            {!onboarding && <BottomTerminalDrawer threadId={activeThreadId} />}
+          </main>
+          {rightPanelOpen && !onboarding && (
+            <ResizeHandle
+              label={t("common.rightPanelWidth")}
+              value={rightPanelWidth}
+              min={300}
+              max={720}
+              side="left"
+              onResize={setRightPanelWidth}
+              onCommit={(w) => setRightPanelWidth(w, true)}
+              onDragChange={setResizing}
+            />
+          )}
+          <div
+            aria-hidden={!rightPanelOpen || onboarding}
+            className={`shrink-0 overflow-hidden ${
+              resizing ? "" : "transition-[width] duration-200 ease-out"
+            } ${rightPanelOpen && !onboarding ? "" : "pointer-events-none"}`}
+            style={{ width: rightPanelOpen && !onboarding ? rightPanelWidth : 0 }}
+          >
+            <RightPanel width={rightPanelWidth} />
+          </div>
+        </div>
+        {activeElicitation && !inlineCovered && (
+          <ElicitationModal
+            key={activeElicitation.requestId}
+            request={activeElicitation}
+            onSubmit={(action, content) => {
+              const { runId, requestId } = activeElicitation;
+              // Keep the modal (and its values) until the answer is accepted.
+              void runsRespondElicitation(runId, requestId, action, content)
+                .then(() => useRunsStore.getState().clearElicitation(requestId))
+                .catch((err) => {
+                  console.error("runs_respond_elicitation failed", err);
+                  useUiStore.getState().setGlobalError({
+                    kind: "protocol",
+                    message: err instanceof Error ? err.message : String(err),
+                  });
+                });
+            }}
           />
         )}
-        <div
-          aria-hidden={!rightPanelOpen || onboarding}
-          className={`shrink-0 overflow-hidden ${
-            resizing ? "" : "transition-[width] duration-200 ease-out"
-          } ${rightPanelOpen && !onboarding ? "" : "pointer-events-none"}`}
-          style={{ width: rightPanelOpen && !onboarding ? rightPanelWidth : 0 }}
-        >
-          <RightPanel width={rightPanelWidth} />
-        </div>
+        <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
+        {contextMenu && (
+          <ContextMenu
+            x={contextMenu.x}
+            y={contextMenu.y}
+            items={contextMenu.items}
+            onClose={() => setContextMenu(null)}
+          />
+        )}
+        {!onboarding && <ErrorBanner />}
+        <FpsOverlay />
+        <WindowControls />
+        {imagePreview && (
+          <ImageLightbox
+            src={imagePreview.src}
+            alt={imagePreview.alt}
+            onClose={closeImagePreview}
+          />
+        )}
       </div>
-      {activeElicitation && !inlineCovered && (
-        <ElicitationModal
-          key={activeElicitation.requestId}
-          request={activeElicitation}
-          onSubmit={(action, content) => {
-            const { runId, requestId } = activeElicitation;
-            // Keep the modal (and its values) until the answer is accepted.
-            void runsRespondElicitation(runId, requestId, action, content)
-              .then(() => useRunsStore.getState().clearElicitation(requestId))
-              .catch((err) => {
-                console.error("runs_respond_elicitation failed", err);
-                useUiStore.getState().setGlobalError({
-                  kind: "protocol",
-                  message: err instanceof Error ? err.message : String(err),
-                });
-              });
-          }}
-        />
-      )}
-      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
-      {contextMenu && (
-        <ContextMenu
-          x={contextMenu.x}
-          y={contextMenu.y}
-          items={contextMenu.items}
-          onClose={() => setContextMenu(null)}
-        />
-      )}
-      {!onboarding && <ErrorBanner />}
-      <FpsOverlay />
-      {imagePreview && (
-        <ImageLightbox src={imagePreview.src} alt={imagePreview.alt} onClose={closeImagePreview} />
-      )}
-    </div>
+    </AppChromeProvider>
   );
 }

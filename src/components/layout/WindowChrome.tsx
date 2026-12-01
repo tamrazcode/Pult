@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useState } from "react";
 import type { ReactElement, ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Copy, Minus, PanelLeft, PanelRight, Square, X } from "lucide-react";
 import { isTauri } from "../../lib/tauri";
@@ -101,6 +102,96 @@ function HeaderToggle({
   );
 }
 
+type AppChromeState = {
+  enabled: boolean;
+  target: HTMLElement | null;
+  setTarget: (node: HTMLElement | null) => void;
+};
+
+const AppChromeContext = createContext<AppChromeState | null>(null);
+
+/**
+ * Owns the app top bar and its slot. Route headers portal their content into
+ * the bar when it is enabled; standalone renders (tests, onboarding) fall back
+ * to the legacy in-card header.
+ */
+export function AppChromeProvider({
+  enabled,
+  children,
+}: {
+  enabled: boolean;
+  children: ReactNode;
+}): ReactElement {
+  const [target, setTarget] = useState<HTMLElement | null>(null);
+  const value = useMemo(() => ({ enabled, target, setTarget }), [enabled, target]);
+  return <AppChromeContext.Provider value={value}>{children}</AppChromeContext.Provider>;
+}
+
+/** The single top chrome strip above the workspace island (Antigravity-style). */
+export function AppTopBar(): ReactElement {
+  const sidebarOpen = useUiStore((s) => s.sidebarOpen);
+  const rightPanelOpen = useUiStore((s) => s.rightPanelOpen);
+  const setTarget = useContext(AppChromeContext)?.setTarget;
+  return (
+    <header
+      data-app-top-bar
+      data-tauri-drag-region
+      className={`flex h-10 shrink-0 select-none items-center gap-2 bg-shell pl-3 ${
+        isTauri() && !rightPanelOpen ? "pr-[136px]" : "pr-3"
+      }`}
+    >
+      {!sidebarOpen && <SidebarToggleButton />}
+      <div
+        id="app-top-bar-slot"
+        ref={setTarget}
+        data-tauri-drag-region
+        className="flex min-w-0 flex-1 items-center gap-2"
+      />
+    </header>
+  );
+}
+
+/**
+ * Header chrome shared by the chat and route headers: one <header> in the app
+ * top bar, or the legacy in-card header when the bar is absent/disabled.
+ */
+export function HeaderContent({
+  children,
+  hidePanels = false,
+}: {
+  children: ReactNode;
+  hidePanels?: boolean;
+}): ReactNode {
+  const chrome = useContext(AppChromeContext);
+  const sidebarOpen = useUiStore((s) => s.sidebarOpen);
+  const rightPanelOpen = useUiStore((s) => s.rightPanelOpen);
+
+  if (chrome?.enabled) {
+    if (!chrome.target) return null;
+    return createPortal(
+      <div className="group/header relative flex min-w-0 flex-1 items-center gap-2 select-none">
+        {children}
+        {!hidePanels && <PanelToggleButtons />}
+      </div>,
+      chrome.target,
+    );
+  }
+
+  return (
+    <header
+      data-tauri-drag-region
+      className={`group/header relative flex h-10 shrink-0 select-none items-center gap-2 bg-canvas pl-4 ${
+        isTauri() && !rightPanelOpen ? "pr-[136px]" : "pr-3"
+      }`}
+    >
+      {!sidebarOpen && <SidebarToggleButton />}
+      {children}
+      {!hidePanels && <PanelToggleButtons />}
+      {chrome === null && <WindowControls />}
+    </header>
+  );
+}
+
 /** Native window buttons are only meaningful inside the Tauri shell. */
 export function WindowControls(): ReactElement | null {
   return isTauri() ? <TauriWindowControls /> : null;
@@ -178,16 +269,8 @@ export function RouteHeader({
   actions?: ReactNode;
   hidePanels?: boolean;
 }): ReactElement {
-  const sidebarOpen = useUiStore((s) => s.sidebarOpen);
-  const rightPanelOpen = useUiStore((s) => s.rightPanelOpen);
   return (
-    <header
-      data-tauri-drag-region
-      className={`flex h-10 shrink-0 select-none items-center gap-2 bg-canvas pl-4 ${
-        isTauri() && !rightPanelOpen ? "pr-[136px]" : "pr-3"
-      }`}
-    >
-      {!sidebarOpen && <SidebarToggleButton />}
+    <HeaderContent hidePanels={hidePanels}>
       <h1 className="shrink-0 truncate text-base font-medium text-text-primary">{title}</h1>
       {subtitle && (
         <>
@@ -199,8 +282,6 @@ export function RouteHeader({
       )}
       <div data-tauri-drag-region className="min-w-2 flex-1" />
       {actions}
-      {!hidePanels && <PanelToggleButtons />}
-      <WindowControls />
-    </header>
+    </HeaderContent>
   );
 }
