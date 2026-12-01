@@ -2044,6 +2044,11 @@ impl AgentRuntime {
         stop_reason: &str,
         failure: Option<String>,
     ) -> Result<(), crate::PultError> {
+        // Arm before the checkpoint await: a terminal that exits while the git
+        // snapshot runs must still become Pending, not be suppressed as
+        // "already exited before arming".
+        self.terminals()
+            .arm_after_run(run_id, stop_reason == "cancelled");
         match self.store.finish_run_with_terminal_event(
             run_id,
             thread_id,
@@ -2100,9 +2105,6 @@ impl AgentRuntime {
         if let Ok(thread) = self.store.get_thread(thread_id) {
             self.checkpoint_turn(&thread, run_id).await;
         }
-        // ACP terminals that outlived this run wake the thread on exit.
-        self.terminals()
-            .arm_after_run(run_id, stop_reason == "cancelled");
         let deleting = {
             let mut guard = self.inner.lock().expect("runtime lock poisoned");
             guard.runs.remove(run_id);

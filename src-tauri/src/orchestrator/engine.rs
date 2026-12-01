@@ -1408,12 +1408,20 @@ impl OrchestratorEngine {
         let instance_id = last_run.instance_id.clone();
         // A terminal belongs to one agent connection; a different provider
         // session cannot read its output, so dropping the notice is honest.
+        // shortcut: the pool check below is not owner-pinned to the dispatch,
+        // so a session expiring in that tiny window can still make the output
+        // unreadable; the prompt tells the agent to continue from the exit
+        // status if that happens.
         let mut terminal_ids = Vec::new();
         let mut foreign_terminals = Vec::new();
         let finished_terminals: Vec<_> = terminal_completions
             .into_iter()
             .filter_map(|terminal| {
-                if terminal.instance_id == instance_id {
+                if terminal.instance_id == instance_id
+                    && runtime
+                        .pool
+                        .owns_parked_session(parent_thread_id, &terminal.owner_token)
+                {
                     terminal_ids.push(terminal.terminal_id.clone());
                     Some(terminal)
                 } else {
@@ -1498,7 +1506,7 @@ impl OrchestratorEngine {
                     .map(|code| format!("exit code: {code}"))
                     .unwrap_or_else(|| "exit code: unknown".to_string());
                 text.push_str(&format!(
-                    "\n- ACP terminal {} finished ({}). Read its output through your ACP terminal API and continue the task if needed.\n",
+                    "\n- ACP terminal {} finished ({}). Read its output through your ACP terminal API if the session is still alive; otherwise continue from the exit status.\n",
                     terminal.terminal_id, exit
                 ));
             }

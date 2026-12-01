@@ -33,6 +33,8 @@ pub struct TerminalCompletion {
     pub terminal_id: String,
     pub thread_id: String,
     pub instance_id: String,
+    /// Agent connection that can still read this terminal's output.
+    pub owner_token: String,
     pub exit_code: Option<u32>,
 }
 
@@ -144,6 +146,7 @@ impl TerminalRegistry {
                 terminal_id: entry.terminal_id.clone(),
                 thread_id: owner.thread_id.clone(),
                 instance_id: owner.instance_id.clone(),
+                owner_token: entry.owner_token.clone(),
                 exit_code: entry.exit.as_ref().and_then(|exit| exit.exit_code),
             });
         }

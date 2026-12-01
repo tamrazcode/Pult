@@ -160,6 +160,21 @@ impl IdlePool {
         Some(entry)
     }
 
+    /// Only a parked connection can still serve its ACP terminals. An absent
+    /// entry means there is no evidence the session was recycled; an expired,
+    /// dead or foreign entry invalidates terminal-output notices.
+    pub fn owns_parked_session(&self, thread_id: &str, owner_token: &str) -> bool {
+        let entries = self.lock();
+        match entries.get(thread_id) {
+            None => true,
+            Some(entry) => {
+                entry.owner_token == owner_token
+                    && !entry.conn.is_dead()
+                    && Instant::now().duration_since(entry.last_used) <= IDLE_TTL
+            }
+        }
+    }
+
     pub fn park(&self, thread_id: String, entry: IdleConn) {
         let now = Instant::now();
         let mut kill = Vec::new();
@@ -270,7 +285,10 @@ impl IdlePool {
 
     /// Snapshot of the parked connections (app shutdown kills them all).
     pub fn conns(&self) -> Vec<Arc<AgentConn>> {
-        self.lock().values().map(|entry| Arc::clone(&entry.conn)).collect()
+        self.lock()
+            .values()
+            .map(|entry| Arc::clone(&entry.conn))
+            .collect()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, IdleConn>> {
