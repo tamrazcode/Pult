@@ -224,4 +224,31 @@ describe("applyRunEvent", () => {
     expect(view.usage).toEqual({ tokens: 42 });
     expect(view.modeId).toBe("code");
   });
+
+  it("extracts live plan entries from provider-native todo/plan tool calls", () => {
+    let view = emptyRunView(true);
+    view = applyRunEvent(view, {
+      ...meta(),
+      kind: "tool_call",
+      payload: {
+        toolCallId: "todo-1",
+        title: "TodoWrite",
+        kind: "other",
+        status: "completed",
+        locations: [],
+        rawInput: {
+          todos: [
+            { content: "Inspect repository", status: "done" },
+            { content: "Implement bento shell", status: "in_progress" },
+            { content: "Run test suite", status: "pending" },
+          ],
+        },
+      },
+    });
+    expect(view.plan).toEqual([
+      { content: "Inspect repository", status: "completed" },
+      { content: "Implement bento shell", status: "in_progress" },
+      { content: "Run test suite", status: "pending" },
+    ]);
+  });
 });

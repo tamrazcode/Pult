@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { formatNumber, useT } from "../../lib/i18n";
 import { parseDiffLines, toSplitRows } from "../../lib/diffSplit";
 import type { DiffLine } from "../../lib/diffSplit";
 
@@ -44,6 +45,7 @@ function LineCell({ line, emptyCopy }: { line: DiffLine | null; emptyCopy?: stri
 }
 
 export function UnifiedLines({ raw }: { raw: string }) {
+  const t = useT();
   const lines = useMemo(() => parseDiffLines(raw), [raw]);
   const [showAll, setShowAll] = useState(false);
   useEffect(() => setShowAll(false), [raw]);
@@ -72,7 +74,7 @@ export function UnifiedLines({ raw }: { raw: string }) {
           onClick={() => setShowAll(true)}
           className="mx-2 my-1 rounded-(--radius-sm) border border-border-subtle px-2 py-1 text-xs text-text-secondary hover:bg-hover"
         >
-          Show all {lines.length.toLocaleString("en-US")} lines
+          {t("panels.diff.showAllLines", { count: formatNumber(lines.length) })}
         </button>
       )}
     </div>
@@ -80,6 +82,7 @@ export function UnifiedLines({ raw }: { raw: string }) {
 }
 
 export function SplitLines({ raw }: { raw: string }) {
+  const t = useT();
   const rows = useMemo(() => toSplitRows(parseDiffLines(raw)), [raw]);
   const [showAll, setShowAll] = useState(false);
   useEffect(() => setShowAll(false), [raw]);
@@ -102,7 +105,7 @@ export function SplitLines({ raw }: { raw: string }) {
           onClick={() => setShowAll(true)}
           className="col-span-2 mx-2 my-1 rounded-(--radius-sm) border border-border-subtle px-2 py-1 text-xs text-text-secondary hover:bg-hover"
         >
-          Show all {rows.length.toLocaleString("en-US")} lines
+          {t("panels.diff.showAllLines", { count: formatNumber(rows.length) })}
         </button>
       )}
     </div>

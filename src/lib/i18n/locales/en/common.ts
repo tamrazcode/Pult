@@ -94,4 +94,7 @@ export const common = {
   "common.copyPath": "Copy path",
   "common.sidebarWidth": "Sidebar width",
   "common.rightPanelWidth": "Right panel width",
+  "common.connectionFailed": "Connection failed: {{message}}",
+  "common.expand": "Expand",
+  "common.collapse": "Collapse",
 } as const;

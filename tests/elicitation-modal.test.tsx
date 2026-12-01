@@ -235,4 +235,86 @@ describe("ElicitationModal", () => {
 
     composer.remove();
   });
+
+  it("question mode: supports single-choice option, custom free-text input, or both", async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+    render(
+      <ElicitationModal
+        request={makeRequest(
+          {
+            mode: "question",
+            questions: [
+              {
+                id: "arch",
+                question: "Which storage engine should we use?",
+                options: ["SQLite (Recommended)", "PostgreSQL", "In-memory"],
+                multiSelect: false,
+              },
+            ],
+          },
+          "Which storage engine should we use?",
+        )}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    const submit = screen.getByRole("button", { name: "Submit" });
+    expect(submit).toBeDisabled();
+
+    // Pick an option AND add custom detail in the free-text input.
+    await user.click(screen.getByRole("radio", { name: /SQLite \(Recommended\)/i }));
+    expect(submit).not.toBeDisabled();
+
+    const customInput = screen.getByPlaceholderText(/Type your own answer/i);
+    await user.type(customInput, "enable WAL mode");
+    await user.click(submit);
+
+    expect(onSubmit).toHaveBeenCalledOnce();
+    expect(onSubmit).toHaveBeenCalledWith(
+      "accept",
+      expect.objectContaining({
+        selected: ["SQLite (Recommended)"],
+        customText: "enable WAL mode",
+        answer: "SQLite (Recommended); enable WAL mode",
+      }),
+    );
+  });
+
+  it("question mode: allows submitting a custom free-text answer without selecting a preset option", async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+    render(
+      <ElicitationModal
+        request={makeRequest(
+          {
+            mode: "question",
+            questions: [
+              {
+                id: "approach",
+                question: "How should we migrate?",
+                options: ["Big bang", "Dual write"],
+                multiSelect: true,
+              },
+            ],
+          },
+          "How should we migrate?",
+        )}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    const customInput = screen.getByPlaceholderText(/Type your own answer/i);
+    await user.type(customInput, "Shadow reads first{Enter}");
+
+    expect(onSubmit).toHaveBeenCalledOnce();
+    expect(onSubmit).toHaveBeenCalledWith(
+      "accept",
+      expect.objectContaining({
+        selected: [],
+        customText: "Shadow reads first",
+        answer: "Shadow reads first",
+      }),
+    );
+  });
 });

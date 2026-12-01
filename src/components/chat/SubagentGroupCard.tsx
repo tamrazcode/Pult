@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { ChevronDown, ChevronRight, Layers } from "lucide-react";
+import { plural, useT } from "../../lib/i18n";
 import type { DelegatedTask } from "../../lib/types";
 import { isTaskActive } from "../../stores/subagents";
 import { ProviderLogo } from "./ProviderLogo";
@@ -7,6 +8,7 @@ import { SubagentCard } from "./SubagentCard";
 
 /** Two or more siblings in one parent run collapse into one stack row. */
 export function SubagentGroupCard({ tasks }: { tasks: DelegatedTask[] }) {
+  const t = useT();
   const [open, setOpen] = useState(false);
   const active = tasks.filter((task) => isTaskActive(task.status)).length;
   const failed = tasks.filter((task) => task.status === "failed").length;
@@ -45,10 +47,14 @@ export function SubagentGroupCard({ tasks }: { tasks: DelegatedTask[] }) {
           ))}
         </div>
         <span className="min-w-0 flex-1 truncate text-sm text-text-primary">
-          {tasks.length} subagents
+          {plural("subagents.groupCount", tasks.length)}
         </span>
         <span className={`shrink-0 text-xs ${failed > 0 ? "text-danger" : "text-text-tertiary"}`}>
-          {active > 0 ? `${active} working` : failed > 0 ? `${failed} failed` : "done"}
+          {active > 0
+            ? t("subagents.groupWorking", { count: active })
+            : failed > 0
+              ? t("subagents.groupFailed", { count: failed })
+              : t("subagents.groupDone")}
         </span>
       </button>
       {open && (

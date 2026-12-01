@@ -109,7 +109,7 @@ export function SubagentCard({ task }: { task: DelegatedTask }) {
       <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-text-tertiary">
         <span className="font-mono">{task.targetModel ?? task.targetInstanceId}</span>
         {task.role && task.role !== "general" && <span>· {task.role}</span>}
-        {task.isolation === "worktree" && <span>· worktree</span>}
+        {task.isolation === "worktree" && <span>· {t("subagents.worktree")}</span>}
         <span>· {elapsed(task.startedAt, task.finishedAt)}</span>
         {task.queuedCount ? (
           <span data-queued-count>

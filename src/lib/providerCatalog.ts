@@ -4,6 +4,7 @@ import type { ProviderBrand } from "../components/chat/ProviderLogo";
 export interface ProviderCatalogEntry {
   id: string;
   displayName: string;
+  /** Translation key rendered with t(). */
   description: string;
   brand: ProviderBrand;
   /** DetectedAgent.suggestedInstanceId, when the CLI is on PATH. */
@@ -15,7 +16,7 @@ export interface ProviderCatalogEntry {
   experimental?: boolean;
   /** npm package Pult can install for one-click connect. */
   installPackage?: string;
-  /** How to get the CLI when Pult has no installer. */
+  /** Translation key for how to get the CLI when Pult has no installer. */
   manualInstallHint?: string;
   /** Optional env var for API-key auth instead of a subscription login. */
   apiKeyEnv?: string;
@@ -27,7 +28,7 @@ export const PROVIDER_CATALOG: ProviderCatalogEntry[] = [
   {
     id: "codex",
     displayName: "Codex",
-    description: "OpenAI's coding agent through the official ACP bridge.",
+    description: "settings.catalog.codex",
     brand: "codex",
     detectedId: "codex",
     command: "npx",
@@ -38,7 +39,7 @@ export const PROVIDER_CATALOG: ProviderCatalogEntry[] = [
   {
     id: "claude-code",
     displayName: "Claude",
-    description: "Anthropic's Claude Code through the community ACP adapter.",
+    description: "settings.catalog.claude",
     brand: "claude",
     detectedId: "claude-code",
     command: "npx",
@@ -49,28 +50,28 @@ export const PROVIDER_CATALOG: ProviderCatalogEntry[] = [
   {
     id: "cursor",
     displayName: "Cursor",
-    description: "Cursor CLI in ACP mode. Experimental; requires a recent CLI.",
+    description: "settings.catalog.cursor",
     brand: "cursor",
     detectedId: "cursor",
     command: "cursor-agent",
     args: ["acp"],
     experimental: true,
-    manualInstallHint: "Install Cursor, then enable its CLI (`cursor-agent`) on PATH.",
+    manualInstallHint: "settings.catalog.cursorHint",
   },
   {
     id: "grok",
     displayName: "Grok",
-    description: "xAI's Grok Build CLI over ACP.",
+    description: "settings.catalog.grok",
     brand: "grok",
     detectedId: "grok",
     command: "grok",
     args: ["agent", "stdio"],
-    manualInstallHint: "Install the Grok Build CLI and sign in with `grok` first.",
+    manualInstallHint: "settings.catalog.grokHint",
   },
   {
     id: "opencode",
     displayName: "OpenCode",
-    description: "OpenCode speaks ACP natively.",
+    description: "settings.catalog.opencode",
     brand: "opencode",
     detectedId: "opencode",
     command: "opencode",
@@ -80,7 +81,7 @@ export const PROVIDER_CATALOG: ProviderCatalogEntry[] = [
   {
     id: "gemini-cli",
     displayName: "Gemini",
-    description: "Google's Gemini CLI in experimental ACP mode.",
+    description: "settings.catalog.gemini",
     brand: "gemini",
     detectedId: "gemini-cli",
     command: "gemini",
@@ -91,35 +92,35 @@ export const PROVIDER_CATALOG: ProviderCatalogEntry[] = [
   {
     id: "antigravity",
     displayName: "Antigravity",
-    description: "Google's Antigravity ACP server (installed by Pult or T3).",
+    description: "settings.catalog.antigravity",
     brand: "antigravity",
     detectedId: "antigravity",
     command: "agy_acp_server",
     args: [],
-    manualInstallHint: "Install the Antigravity app; Pult adopts its ACP server automatically.",
+    manualInstallHint: "settings.catalog.antigravityHint",
   },
   {
     id: "muse",
     displayName: "Muse Code",
-    description: "Muse Code ACP (>= 1.4.16). Experimental.",
+    description: "settings.catalog.muse",
     brand: "muse",
     detectedId: "muse",
     command: "muse",
     args: ["acp"],
     experimental: true,
     apiKeyEnv: "META_API_KEY",
-    manualInstallHint: "Install Muse Code and sign in with its CLI first.",
+    manualInstallHint: "settings.catalog.museHint",
   },
   {
     id: "pi",
     displayName: "Pi",
-    description: "Pi native RPC (chat + tools). Experimental.",
+    description: "settings.catalog.pi",
     brand: "pi",
     detectedId: "pi",
     command: "pi",
     args: [],
     experimental: true,
     driver: "pi_rpc",
-    manualInstallHint: "Install the Pi CLI and sign in with its CLI first.",
+    manualInstallHint: "settings.catalog.piHint",
   },
 ];

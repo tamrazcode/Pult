@@ -247,7 +247,7 @@ export function WelcomePage() {
                     <input
                       value={handle}
                       onChange={(event) => setHandle(event.target.value.toLowerCase())}
-                      placeholder="you"
+                      placeholder={t("profile.handlePlaceholder")}
                       aria-label={t("profile.handle")}
                       maxLength={24}
                       className="h-full min-w-0 flex-1 bg-transparent px-1 text-sm text-text-primary placeholder:text-text-tertiary focus:outline-none"

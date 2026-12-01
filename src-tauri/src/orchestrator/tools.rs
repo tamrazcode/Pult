@@ -4,7 +4,7 @@
 
 use serde_json::{json, Value};
 
-pub const ORCHESTRATOR_TOOL_NAMES: [&str; 10] = [
+pub const ORCHESTRATOR_TOOL_NAMES: [&str; 12] = [
     "orchestrator_capabilities",
     "delegate_task",
     "wait_tasks",
@@ -15,6 +15,8 @@ pub const ORCHESTRATOR_TOOL_NAMES: [&str; 10] = [
     "run_background",
     "background_status",
     "cancel_background",
+    "update_plan",
+    "ask_user",
 ];
 
 /// Tools that read only orchestration state and therefore work even when the
@@ -177,6 +179,63 @@ pub fn tool_specs() -> Value {
                 "properties": { "jobId": { "type": "string" } },
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "update_plan",
+            "description": "Publish or update a live step-by-step checklist in the chat UI. Send the full ordered list of steps on multi-step tasks (3-12 steps), marking the active step 'in_progress' and finished steps 'completed'.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["steps"],
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 20,
+                        "items": {
+                            "type": "object",
+                            "required": ["title", "status"],
+                            "properties": {
+                                "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+                                "status": { "type": "string", "enum": ["pending", "in_progress", "completed", "done"] }
+                            },
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ask_user",
+            "description": "Ask the user one or more clarifying questions with clickable options and an automatic custom free-text input field, and wait for their response.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["questions"],
+                "properties": {
+                    "questions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 6,
+                        "items": {
+                            "type": "object",
+                            "required": ["question", "options"],
+                            "properties": {
+                                "id": { "type": "string", "maxLength": 64 },
+                                "question": { "type": "string", "minLength": 1, "maxLength": 500 },
+                                "options": {
+                                    "type": "array",
+                                    "minItems": 2,
+                                    "maxItems": 8,
+                                    "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+                                },
+                                "multiSelect": { "type": "boolean" }
+                            },
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -213,6 +272,8 @@ mod tests {
             "steer_task",
             "run_background",
             "cancel_background",
+            "update_plan",
+            "ask_user",
         ] {
             assert!(!is_read_only_tool(name), "{name} mutates or waits");
         }

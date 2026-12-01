@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { Check } from "lucide-react";
 import { Button } from "../ui/button";
 import { ipcErrorMessage, openExternalUrl } from "../../lib/ipc";
 import { useT } from "../../lib/i18n";
@@ -7,13 +8,25 @@ export interface ElicitationRequest {
   runId: string;
   requestId: string;
   message: string;
-  /** Raw elicitation/create detail: mode ("form"|"url"|other), requestedSchema, url, elicitationId. */
+  /** Raw elicitation/create detail: mode ("question"|"form"|"url"|other), questions, requestedSchema, url. */
   detail: Record<string, unknown>;
 }
 
 export interface ElicitationModalProps {
   request: ElicitationRequest;
   onSubmit: (action: "accept" | "decline" | "cancel", content?: Record<string, unknown>) => void;
+}
+
+interface QuestionItem {
+  id: string;
+  question: string;
+  options: string[];
+  multiSelect: boolean;
+}
+
+interface QuestionAnswerState {
+  selected: string[];
+  customText: string;
 }
 
 /* One renderable schema property. Values live in a single record; numbers are
@@ -36,8 +49,51 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function stringList(value: unknown): string[] | null {
   if (!Array.isArray(value)) return null;
-  const out = value.filter((v): v is string => typeof v === "string");
+  const out = value
+    .map((v) => {
+      if (typeof v === "string") return v.trim();
+      if (isPlainObject(v) && typeof v.label === "string") return v.label.trim();
+      return "";
+    })
+    .filter((v) => v.length > 0);
   return out.length > 0 ? out : null;
+}
+
+/** Parses `ask_user` / multiple-choice + custom-input question payloads. */
+function parseQuestions(
+  detail: Record<string, unknown>,
+  fallbackMessage: string,
+): QuestionItem[] | null {
+  if (Array.isArray(detail.questions) && detail.questions.length > 0) {
+    const out: QuestionItem[] = [];
+    detail.questions.forEach((raw, idx) => {
+      if (!isPlainObject(raw)) return;
+      const question =
+        typeof raw.question === "string" && raw.question.trim() !== ""
+          ? raw.question.trim()
+          : fallbackMessage;
+      const options = stringList(raw.options) ?? [];
+      if (!question || options.length === 0) return;
+      const id = typeof raw.id === "string" && raw.id.trim() !== "" ? raw.id.trim() : `q${idx + 1}`;
+      const multiSelect = Boolean(raw.multiSelect ?? raw.is_multi_select ?? raw.multi);
+      out.push({ id, question, options, multiSelect });
+    });
+    return out.length > 0 ? out : null;
+  }
+  if (detail.mode === "question") {
+    const options = stringList(detail.options);
+    if (options) {
+      return [
+        {
+          id: "q1",
+          question: fallbackMessage,
+          options,
+          multiSelect: Boolean(detail.multiSelect),
+        },
+      ];
+    }
+  }
+  return null;
 }
 
 /* Returns the renderable fields for a form-mode request, or null when the
@@ -131,11 +187,21 @@ export function ElicitationModal({
 }: ElicitationModalProps & { inline?: boolean }) {
   const t = useT();
   const { message, detail } = request;
-  const fields = useMemo(() => parseFields(detail), [detail]);
+  const questions = useMemo(() => parseQuestions(detail, message), [detail, message]);
+  const fields = useMemo(() => (questions ? null : parseFields(detail)), [detail, questions]);
   // Values are keyed to the request the modal mounts with; the parent mounts a
   // fresh modal per pending request, so no reset logic is needed here.
   const [values, setValues] = useState<Record<string, FieldValue>>(() =>
     initialValues(fields ?? []),
+  );
+  const [questionAnswers, setQuestionAnswers] = useState<Record<string, QuestionAnswerState>>(
+    () => {
+      const init: Record<string, QuestionAnswerState> = {};
+      for (const q of questions ?? []) {
+        init[q.id] = { selected: [], customText: "" };
+      }
+      return init;
+    },
   );
   const [urlError, setUrlError] = useState<string | null>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -185,8 +251,9 @@ export function ElicitationModal({
   }, [inline]);
 
   const url = typeof detail.url === "string" && detail.url !== "" ? detail.url : null;
+  const isQuestion = questions !== null;
   const isForm = fields !== null;
-  const isUrl = detail.mode === "url" && url !== null;
+  const isUrl = !isQuestion && detail.mode === "url" && url !== null;
 
   const setValue = (name: string, value: FieldValue) =>
     setValues((prev) => ({ ...prev, [name]: value }));
@@ -201,10 +268,63 @@ export function ElicitationModal({
       };
     });
 
-  const canAccept = isForm && fields.every((field) => fieldFilled(field, values[field.name]));
+  const toggleQuestionChoice = (q: QuestionItem, option: string) => {
+    setQuestionAnswers((prev) => {
+      const current = prev[q.id] ?? { selected: [], customText: "" };
+      const exists = current.selected.includes(option);
+      const nextSelected = q.multiSelect
+        ? exists
+          ? current.selected.filter((item) => item !== option)
+          : [...current.selected, option]
+        : exists
+          ? []
+          : [option];
+      return { ...prev, [q.id]: { ...current, selected: nextSelected } };
+    });
+  };
+
+  const setQuestionCustomText = (id: string, customText: string) => {
+    setQuestionAnswers((prev) => {
+      const current = prev[id] ?? { selected: [], customText: "" };
+      return { ...prev, [id]: { ...current, customText } };
+    });
+  };
+
+  const canAcceptQuestions =
+    isQuestion &&
+    questions.every((q) => {
+      const state = questionAnswers[q.id];
+      return Boolean(state && (state.selected.length > 0 || state.customText.trim().length > 0));
+    });
+
+  const canAccept = isQuestion
+    ? canAcceptQuestions
+    : isForm && fields.every((field) => fieldFilled(field, values[field.name]));
 
   const accept = () => {
-    if (!canAccept || fields === null) return;
+    if (!canAccept) return;
+    if (isQuestion && questions !== null) {
+      const byId: Record<string, unknown> = {};
+      for (const q of questions) {
+        const state = questionAnswers[q.id] ?? { selected: [], customText: "" };
+        const custom = state.customText.trim();
+        const combined = [...state.selected, ...(custom ? [custom] : [])].join("; ");
+        byId[q.id] = {
+          question: q.question,
+          selected: state.selected,
+          customText: custom || undefined,
+          answer: combined,
+        };
+      }
+      if (questions.length === 1) {
+        const only = byId[questions[0]!.id] as Record<string, unknown>;
+        onSubmit("accept", { ...only, questions: byId });
+      } else {
+        onSubmit("accept", { questions: byId });
+      }
+      return;
+    }
+    if (fields === null) return;
     const content: Record<string, unknown> = {};
     for (const field of fields) {
       const value = contentValue(field, values[field.name]);
@@ -245,7 +365,74 @@ export function ElicitationModal({
         {t("chat.elicitation.request")}
       </div>
       <div className="space-y-4 px-4 py-3">
-        <p className="text-sm text-text-primary">{message}</p>
+        {!isQuestion && <p className="text-sm text-text-primary">{message}</p>}
+
+        {isQuestion &&
+          questions.map((q) => {
+            const state = questionAnswers[q.id] ?? { selected: [], customText: "" };
+            return (
+              <div key={q.id} className="space-y-2.5">
+                <div className="space-y-0.5">
+                  <p className="text-sm font-medium text-text-primary">{q.question}</p>
+                  {q.multiSelect && (
+                    <p className="text-xs text-text-tertiary">{t("chat.elicitation.multiHint")}</p>
+                  )}
+                </div>
+                <div
+                  role={q.multiSelect ? "group" : "radiogroup"}
+                  aria-label={q.question}
+                  className="space-y-1.5"
+                >
+                  {q.options.map((option, idx) => {
+                    const checked = state.selected.includes(option);
+                    return (
+                      <button
+                        key={option}
+                        type="button"
+                        role={q.multiSelect ? "checkbox" : "radio"}
+                        aria-checked={checked}
+                        onClick={() => toggleQuestionChoice(q, option)}
+                        className={`flex w-full items-center gap-2.5 rounded-(--radius-sm) border px-3 py-2 text-left text-sm transition ${
+                          checked
+                            ? "border-accent bg-accent/12 text-text-primary"
+                            : "border-border-subtle bg-surface-raised/50 text-text-secondary hover:border-border-strong hover:bg-hover hover:text-text-primary"
+                        }`}
+                      >
+                        <span
+                          aria-hidden
+                          className={`flex h-4 w-4 shrink-0 items-center justify-center ${
+                            q.multiSelect ? "rounded-[4px]" : "rounded-full"
+                          } border ${
+                            checked
+                              ? "border-accent bg-accent text-accent-fg"
+                              : "border-text-tertiary/60 bg-transparent"
+                          }`}
+                        >
+                          {checked && <Check size={10} strokeWidth={3} />}
+                        </span>
+                        <span className="tnum text-xs text-text-tertiary">{idx + 1}.</span>
+                        <span className="min-w-0 flex-1">{option}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <input
+                  type="text"
+                  aria-label={`${q.question} — ${t("chat.elicitation.customPlaceholder")}`}
+                  placeholder={t("chat.elicitation.customPlaceholder")}
+                  value={state.customText}
+                  onChange={(e) => setQuestionCustomText(q.id, e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && canAccept) {
+                      e.preventDefault();
+                      accept();
+                    }
+                  }}
+                  className={INPUT_CLASS}
+                />
+              </div>
+            );
+          })}
 
         {isForm &&
           fields.map((field) => {
@@ -356,11 +543,16 @@ export function ElicitationModal({
           </>
         )}
 
-        {!isForm && !isUrl && (
+        {!isQuestion && !isForm && !isUrl && (
           <p className="text-xs text-text-tertiary">{t("chat.elicitation.unknownMode")}</p>
         )}
       </div>
       <div className="flex justify-end gap-2 px-4 pb-4">
+        {isQuestion && (
+          <Button variant="primary" onClick={accept} disabled={!canAccept}>
+            {t("chat.elicitation.submit")}
+          </Button>
+        )}
         {isForm && (
           <Button variant="primary" onClick={accept} disabled={!canAccept}>
             {t("chat.elicitation.accept")}

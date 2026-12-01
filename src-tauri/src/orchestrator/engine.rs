@@ -103,6 +103,14 @@ impl OrchestratorEngine {
             }
             "background_status" => self.background_status(scope, run_id, arguments),
             "cancel_background" => self.cancel_background(scope, arguments),
+            "update_plan" => {
+                let run_id = run_id.ok_or("update_plan needs an active run")?;
+                self.update_plan(run_id, arguments)
+            }
+            "ask_user" => {
+                let run_id = run_id.ok_or("ask_user needs an active run")?;
+                self.ask_user(scope, run_id, arguments).await
+            }
             other => Err(format!("unknown tool: {other}")),
         }
     }
@@ -330,6 +338,131 @@ impl OrchestratorEngine {
             .ok_or_else(|| "bg.not_found: jobId is required".to_string())?;
         let (cancelled, job) = runtime.bg.cancel(&scope.thread_id, job_id)?;
         Ok(json!({ "cancelled": cancelled, "job": job }))
+    }
+
+    fn update_plan(&self, run_id: &str, arguments: &Value) -> Result<Value, String> {
+        let runtime = self.runtime()?;
+        let raw_steps = arguments
+            .get("steps")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "steps array is required".to_string())?;
+        if raw_steps.is_empty() || raw_steps.len() > 20 {
+            return Err("steps must contain between 1 and 20 items".to_string());
+        }
+        let mut entries = Vec::with_capacity(raw_steps.len());
+        for (idx, item) in raw_steps.iter().enumerate() {
+            let content = item
+                .get("title")
+                .or_else(|| item.get("content"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("steps[{idx}].title must be a non-empty string"))?;
+            let status_raw = item
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("pending");
+            let status = match status_raw {
+                "pending" => crate::events::PlanEntryStatus::Pending,
+                "in_progress" => crate::events::PlanEntryStatus::InProgress,
+                "completed" | "done" => crate::events::PlanEntryStatus::Completed,
+                other => {
+                    return Err(format!(
+                        "steps[{idx}].status `{other}` must be pending, in_progress, or completed"
+                    ))
+                }
+            };
+            entries.push(crate::events::PlanEntry {
+                content: content.chars().take(240).collect(),
+                status,
+            });
+        }
+        let count = entries.len();
+        runtime.publish_plan(run_id, entries)?;
+        Ok(json!({ "ok": true, "steps": count }))
+    }
+
+    async fn ask_user(
+        &self,
+        scope: &McpScope,
+        run_id: &str,
+        arguments: &Value,
+    ) -> Result<Value, String> {
+        let runtime = self.runtime()?;
+        let raw_questions = arguments
+            .get("questions")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "questions array is required".to_string())?;
+        if raw_questions.is_empty() || raw_questions.len() > 6 {
+            return Err("questions must contain between 1 and 6 items".to_string());
+        }
+        let mut normalized = Vec::with_capacity(raw_questions.len());
+        let mut headline = String::new();
+        for (idx, item) in raw_questions.iter().enumerate() {
+            let q_text = item
+                .get("question")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("questions[{idx}].question must be non-empty"))?;
+            if headline.is_empty() {
+                headline = q_text.chars().take(500).collect();
+            }
+            let opts_raw = item
+                .get("options")
+                .and_then(Value::as_array)
+                .ok_or_else(|| format!("questions[{idx}].options must be an array"))?;
+            if opts_raw.len() < 2 || opts_raw.len() > 8 {
+                return Err(format!(
+                    "questions[{idx}].options must contain between 2 and 8 strings"
+                ));
+            }
+            let mut opts = Vec::with_capacity(opts_raw.len());
+            for opt in opts_raw {
+                let text = opt
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        format!("questions[{idx}].options entries must be non-empty strings")
+                    })?;
+                opts.push(Value::String(text.chars().take(200).collect()));
+            }
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(64).collect::<String>())
+                .unwrap_or_else(|| format!("q{}", idx + 1));
+            let multi = item
+                .get("multiSelect")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            normalized.push(json!({
+                "id": id,
+                "question": q_text,
+                "options": opts,
+                "multiSelect": multi,
+            }));
+        }
+        let request_id = self.next_id("ask");
+        let detail = json!({
+            "mode": "question",
+            "questions": normalized,
+        });
+        let (action, content) = runtime
+            .ask_user_mcp(&scope.thread_id, run_id, request_id, headline, detail)
+            .await?;
+        let action_str = match action {
+            crate::protocol::types::ElicitationAction::Accept => "accept",
+            crate::protocol::types::ElicitationAction::Decline => "decline",
+            crate::protocol::types::ElicitationAction::Cancel => "cancel",
+        };
+        Ok(json!({
+            "action": action_str,
+            "answers": content.unwrap_or(Value::Null),
+        }))
     }
 
     /// Stops every running background command of a thread without waking it

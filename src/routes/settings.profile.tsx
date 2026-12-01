@@ -108,7 +108,7 @@ function ProfileSettings() {
                 value={handle}
                 maxLength={24}
                 onChange={(event) => setHandle(event.target.value.toLowerCase())}
-                placeholder="you"
+                placeholder={t("profile.handlePlaceholder")}
                 className="h-full min-w-0 flex-1 bg-transparent px-1 text-sm text-text-primary placeholder:text-text-tertiary focus:outline-none"
               />
             </div>

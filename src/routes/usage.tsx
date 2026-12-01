@@ -3,7 +3,7 @@ import { createFileRoute, useRouter } from "@tanstack/react-router";
 import { RefreshCw } from "lucide-react";
 import { RouteHeader } from "../components/layout/WindowChrome";
 import { providersInstancesList, usageReport } from "../lib/ipc";
-import { localizeIpcError, useT } from "../lib/i18n";
+import { localizeIpcError, plural, useT } from "../lib/i18n";
 import {
   computeUsageKpis,
   formatContextFill,
@@ -315,7 +315,7 @@ export function UsagePage() {
                             {thread.threadTitle}
                             {thread.subagentRuns > 0 && (
                               <span className="ml-2 rounded-full bg-active px-1.5 py-0.5 text-xs text-text-tertiary">
-                                +{thread.subagentRuns} subagent
+                                {plural("subagents.usageCount", thread.subagentRuns)}
                               </span>
                             )}
                           </td>

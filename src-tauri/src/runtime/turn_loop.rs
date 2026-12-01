@@ -2104,6 +2104,7 @@ impl AgentRuntime {
             guard
                 .pending_elicitations
                 .retain(|(run, _), _| run != run_id);
+            guard.mcp_elicitations.retain(|(run, _), _| run != run_id);
             guard.deleting_threads.contains(thread_id)
         };
         self.emit_thread_updated(thread_id);

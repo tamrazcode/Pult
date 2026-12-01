@@ -25,7 +25,7 @@ export function NativeSubagentCard({ group }: { group: NativeSubagentGroup }) {
           {group.title}
         </span>
         <span className="shrink-0 rounded-full bg-active px-2 py-0.5 text-xs text-text-tertiary">
-          native
+          {t("subagents.native")}
         </span>
       </button>
       {group.model && (

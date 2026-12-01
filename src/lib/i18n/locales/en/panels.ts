@@ -98,6 +98,7 @@ export const panels = {
   "panels.diff.clean": "Working tree matches {{base}}.",
   "panels.diff.checkpointBanner": "Viewing turn checkpoint {{runId}}",
   "panels.diff.returnToWorktree": "Back to working tree",
+  "panels.diff.showAllLines": "Show all {{count}} lines",
   "panels.pr.title": "Pull requests",
   "panels.pr.body": "PRs you open from pult will be listed here.",
   "panels.pr.empty": "No pull requests yet",

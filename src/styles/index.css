@@ -7,6 +7,7 @@
 /* Map raw tokens onto Tailwind theme namespaces: generates utilities like
    bg-canvas, text-text-secondary, border-border-strong, font-ui. */
 @theme inline {
+  --color-shell: var(--shell-bg);
   --color-canvas: var(--canvas);
   --color-panel: var(--panel-bg);
   --color-chrome: var(--chrome);
@@ -172,12 +173,18 @@
   body {
     margin: 0;
     overflow: hidden;
-    background-color: var(--canvas);
+    color-scheme: dark;
+    background-color: var(--shell-bg);
     color: var(--text-primary);
     font-family: var(--font-family-ui);
     font-size: 14px;
     line-height: 20px;
     -webkit-font-smoothing: antialiased;
+  }
+
+  [data-theme="light"] body,
+  [data-theme="light"] {
+    color-scheme: light;
   }
 
   ::selection {
@@ -232,12 +239,23 @@
   -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 56px), transparent 100%);
 }
 
+/* Antigravity-style inset bento workspace island: crisp rounded boundary on
+   top of --shell-bg. Uses overflow: clip so child headers/backgrounds clip to
+   the radius without creating an accidental programmatic scroll container. */
+.bento-island {
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--canvas);
+  box-shadow: var(--bento-shadow);
+  overflow: clip;
+}
+
 /* Composer ambient glow: dim at rest, alive while the parent run works.
    data-ambient-kind follows the current smart-row action. */
 .composer-ambient {
   background: radial-gradient(
     65% 130% at 50% 100%,
-    color-mix(in srgb, var(--accent) 7%, transparent) 0%,
+    color-mix(in oklab, var(--accent) 7%, transparent) 0%,
     transparent 72%
   );
   opacity: 0.5;
@@ -249,7 +267,7 @@
 .composer-ambient[data-ambient-state="working"] {
   background: radial-gradient(
     65% 130% at 50% 100%,
-    color-mix(in srgb, var(--accent) 14%, transparent) 0%,
+    color-mix(in oklab, var(--accent) 14%, transparent) 0%,
     transparent 75%
   );
   opacity: 1;

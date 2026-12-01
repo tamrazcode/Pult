@@ -5,15 +5,16 @@
    Components consume these via Tailwind arbitrary values or var(), never hex. */
 :root,
 [data-theme="dark"] {
-  --canvas: #000000;
-  --panel-bg: #0c0c0c;
-  --chrome: #0a0a0a;
-  --surface: #111111;
-  --surface-raised: #141414;
-  --input: #1e1e1e;
-  --hover: rgba(255, 255, 255, 0.04);
-  --active: rgba(255, 255, 255, 0.07);
-  --border-subtle: rgba(255, 255, 255, 0.08);
+  --shell-bg: #101013;
+  --canvas: #070709;
+  --panel-bg: #101013;
+  --chrome: #0b0b0e;
+  --surface: #121216;
+  --surface-raised: #17171c;
+  --input: #1d1d23;
+  --hover: rgba(255, 255, 255, 0.045);
+  --active: rgba(255, 255, 255, 0.075);
+  --border-subtle: rgba(255, 255, 255, 0.075);
   --border-strong: rgba(255, 255, 255, 0.14);
   --text-primary: #f5f5f5;
   --text-secondary: #a3a3a3;
@@ -35,7 +36,8 @@
   --composer-tint: rgba(17, 17, 17, 0.4);
   --radius-sm: 8px;
   --radius-md: 12px;
-  --radius-lg: 18px;
+  --radius-lg: 16px;
+  --bento-shadow: 0 1px 0 rgb(255 255 255 / 4%) inset, 0 14px 32px -18px rgb(0 0 0 / 85%);
   --shadow-composer: 0 14px 32px -18px rgb(0 0 0 / 75%);
   --shadow-composer-lift:
     0 1px 0 rgb(255 255 255 / 8%) inset, 0 22px 40px -18px rgb(0 0 0 / 90%),

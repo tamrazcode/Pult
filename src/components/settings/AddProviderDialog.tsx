@@ -9,7 +9,7 @@ import {
   providersPreflight,
   providersInstall,
 } from "../../lib/ipc";
-import { localizeIpcError } from "../../lib/i18n";
+import { localizeIpcError, useT } from "../../lib/i18n";
 import { useUiStore } from "../../stores/ui";
 import type { DetectedAgent, InstanceInfo } from "../../lib/types";
 
@@ -41,6 +41,7 @@ export function AddProviderDialog({
   onClose: () => void;
   onAdded: (id: string) => void;
 }) {
+  const t = useT();
   const [step, setStep] = useState(0);
   const [entry, setEntry] = useState<ProviderCatalogEntry>(PROVIDER_CATALOG[0]!);
   const initial = fieldsFor(PROVIDER_CATALOG[0]!, detected);
@@ -116,10 +117,11 @@ export function AddProviderDialog({
 
   const validateIdentity = () => {
     const value = id.trim();
-    if (!value) return "Instance ID is required.";
-    if (!ID_RE.test(value)) return "Use letters, digits, '-' or '_', starting with a letter.";
-    if (instances.some((instance) => instance.id === value)) return "That instance ID is taken.";
-    if (!label.trim()) return "Label is required.";
+    if (!value) return t("settings.addProvider.errorInstanceIdRequired");
+    if (!ID_RE.test(value)) return t("settings.addProvider.errorInstanceIdInvalid");
+    if (instances.some((instance) => instance.id === value))
+      return t("settings.addProvider.errorInstanceIdTaken");
+    if (!label.trim()) return t("settings.addProvider.errorLabelRequired");
     return null;
   };
 
@@ -127,7 +129,7 @@ export function AddProviderDialog({
     setError(null);
     if (step === 0) {
       if (entry.adapterRequired) {
-        setError("This provider needs a dedicated adapter before it can be added.");
+        setError(t("settings.addProvider.errorAdapterRequired"));
         return;
       }
       setStep(1);
@@ -145,7 +147,7 @@ export function AddProviderDialog({
 
   const add = async () => {
     if (!command.trim()) {
-      setError("Command is required.");
+      setError(t("settings.addProvider.errorCommandRequired"));
       return;
     }
     setSaving(true);
@@ -156,7 +158,7 @@ export function AddProviderDialog({
         try {
           await providersInstall(entry.id);
         } catch (err) {
-          setError(`Install failed: ${localizeIpcError(err)}`);
+          setError(t("settings.addProvider.installFailed", { message: localizeIpcError(err) }));
           return;
         } finally {
           setInstalling(false);
@@ -164,7 +166,7 @@ export function AddProviderDialog({
       }
       const all = await providersInstancesList();
       if (all.some((instance) => instance.id === id.trim())) {
-        setError("That instance ID is taken.");
+        setError(t("settings.addProvider.errorInstanceIdTaken"));
         return;
       }
       const next = all
@@ -214,7 +216,7 @@ export function AddProviderDialog({
             enabled: instance.enabled,
           })),
         );
-        setError(`Connection failed: ${localizeIpcError(err)}`);
+        setError(t("common.connectionFailed", { message: localizeIpcError(err) }));
         return;
       }
       await useUiStore.getState().loadInstances();
@@ -227,7 +229,11 @@ export function AddProviderDialog({
     }
   };
 
-  const steps = ["Provider", "Identity", "Config"];
+  const steps = [
+    "settings.addProvider.stepProvider",
+    "settings.addProvider.stepIdentity",
+    "settings.addProvider.stepConfig",
+  ];
 
   return createPortal(
     <div
@@ -240,20 +246,20 @@ export function AddProviderDialog({
         ref={panelRef}
         role="dialog"
         aria-modal="true"
-        aria-label="Add provider"
+        aria-label={t("settings.addProvider.title")}
         className="flex max-h-[calc(100vh-64px)] w-full max-w-[720px] flex-col overflow-hidden rounded-(--radius-lg) border border-border-strong bg-canvas shadow-2xl"
       >
         <div className="flex items-start justify-between border-b border-border-subtle px-5 py-4">
           <div>
-            <h2 className="text-base font-medium text-text-primary">Add provider</h2>
-            <p className="mt-1 text-xs text-text-tertiary">
-              Add an account or configure a provider on this machine.
-            </p>
+            <h2 className="text-base font-medium text-text-primary">
+              {t("settings.addProvider.title")}
+            </h2>
+            <p className="mt-1 text-xs text-text-tertiary">{t("settings.addProvider.subtitle")}</p>
           </div>
           <button
             ref={closeRef}
             type="button"
-            aria-label="Close"
+            aria-label={t("common.close")}
             onClick={onClose}
             className="flex h-7 w-7 items-center justify-center rounded-(--radius-sm) text-text-tertiary transition hover:bg-hover hover:text-text-secondary"
           >
@@ -283,7 +289,7 @@ export function AddProviderDialog({
                 >
                   {done ? <Check size={10} /> : index + 1}
                 </span>
-                {name}
+                {t(name)}
               </div>
             );
           })}
@@ -292,7 +298,9 @@ export function AddProviderDialog({
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
           {step === 0 && (
             <>
-              <p className="mb-2 text-sm font-medium text-text-primary">Provider</p>
+              <p className="mb-2 text-sm font-medium text-text-primary">
+                {t("settings.addProvider.stepProvider")}
+              </p>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {PROVIDER_CATALOG.map((provider) => {
                   const installed = detected.some(
@@ -329,27 +337,27 @@ export function AddProviderDialog({
                           </span>
                           {installed && (
                             <span className="rounded bg-success/15 px-1 text-[12px] text-success">
-                              Installed
+                              {t("settings.addProvider.installed")}
                             </span>
                           )}
                           {!installed && provider.installPackage && (
                             <span className="rounded bg-accent/15 px-1 text-[12px] text-accent">
-                              Auto-install
+                              {t("settings.addProvider.autoInstall")}
                             </span>
                           )}
                           {!installed && !provider.installPackage && (
                             <span className="rounded bg-active px-1 text-[12px] text-text-tertiary">
-                              Manual setup
+                              {t("settings.addProvider.manualSetup")}
                             </span>
                           )}
                           {provider.experimental && (
                             <span className="rounded bg-warning/15 px-1 text-[12px] text-warning">
-                              Experimental
+                              {t("settings.addProvider.experimental")}
                             </span>
                           )}
                         </span>
                         <span className="mt-1 block text-xs leading-4 text-text-tertiary">
-                          {provider.description}
+                          {t(provider.description)}
                         </span>
                       </span>
                       <span
@@ -367,8 +375,7 @@ export function AddProviderDialog({
               </div>
               {entry.adapterRequired && (
                 <p className="mt-3 rounded-(--radius-sm) border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning">
-                  {entry.displayName} needs a dedicated Pult adapter. It stays visible here, but
-                  cannot be added as ACP yet.
+                  {t("settings.addProvider.adapterRequired", { name: entry.displayName })}
                 </p>
               )}
             </>
@@ -377,9 +384,11 @@ export function AddProviderDialog({
           {step === 1 && (
             <div className="max-w-lg space-y-4">
               <label className="block">
-                <span className="text-sm font-medium text-text-primary">Label</span>
+                <span className="text-sm font-medium text-text-primary">
+                  {t("settings.addProvider.label")}
+                </span>
                 <span className="mt-0.5 block text-xs text-text-tertiary">
-                  Shown in the provider list.
+                  {t("settings.addProvider.labelHint")}
                 </span>
                 <input
                   autoFocus
@@ -389,9 +398,11 @@ export function AddProviderDialog({
                 />
               </label>
               <label className="block">
-                <span className="text-sm font-medium text-text-primary">Instance ID</span>
+                <span className="text-sm font-medium text-text-primary">
+                  {t("settings.addProvider.instanceId")}
+                </span>
                 <span className="mt-0.5 block text-xs text-text-tertiary">
-                  Letters, digits, '-' or '_', starting with a letter.
+                  {t("settings.addProvider.instanceIdHint")}
                 </span>
                 <input
                   value={id}
@@ -412,10 +423,10 @@ export function AddProviderDialog({
                 />
                 <span className="text-xs text-text-tertiary">
                   {detectedAgent
-                    ? "Detected on PATH — command is prefilled."
+                    ? t("settings.addProvider.detected")
                     : entry.installPackage
-                      ? "Not detected on PATH — Pult can install it automatically in the next step."
-                      : "Not detected on PATH — enter the command manually in the next step."}
+                      ? t("settings.addProvider.notDetectedInstall")
+                      : t("settings.addProvider.notDetectedManual")}
                 </span>
               </div>
             </div>
@@ -424,9 +435,11 @@ export function AddProviderDialog({
           {step === 2 && (
             <div className="max-w-lg space-y-4">
               <label className="block">
-                <span className="text-sm font-medium text-text-primary">Command</span>
+                <span className="text-sm font-medium text-text-primary">
+                  {t("settings.addProvider.command")}
+                </span>
                 <span className="mt-0.5 block text-xs text-text-tertiary">
-                  Binary or ACP bridge used by this instance.
+                  {t("settings.addProvider.commandHint")}
                 </span>
                 <input
                   autoFocus
@@ -436,9 +449,11 @@ export function AddProviderDialog({
                 />
               </label>
               <label className="block">
-                <span className="text-sm font-medium text-text-primary">Arguments</span>
+                <span className="text-sm font-medium text-text-primary">
+                  {t("settings.addProvider.arguments")}
+                </span>
                 <span className="mt-0.5 block text-xs text-text-tertiary">
-                  One argument per line, or comma-separated.
+                  {t("settings.addProvider.argumentsHint")}
                 </span>
                 <textarea
                   value={args}
@@ -448,9 +463,11 @@ export function AddProviderDialog({
                 />
               </label>
               <label className="block">
-                <span className="text-sm font-medium text-text-primary">Home path</span>
+                <span className="text-sm font-medium text-text-primary">
+                  {t("settings.providers.homePath")}
+                </span>
                 <span className="mt-0.5 block text-xs text-text-tertiary">
-                  Optional config directory: CLAUDE_CONFIG_DIR for Claude, CODEX_HOME for Codex.
+                  {t("settings.addProvider.homePathHint")}
                 </span>
                 <input
                   value={homePath}
@@ -460,9 +477,11 @@ export function AddProviderDialog({
                 />
               </label>
               <label className="block">
-                <span className="text-sm font-medium text-text-primary">Shadow home path</span>
+                <span className="text-sm font-medium text-text-primary">
+                  {t("settings.providers.shadowHomePath")}
+                </span>
                 <span className="mt-0.5 block text-xs text-text-tertiary">
-                  Optional separate profile; wins over the home path when set.
+                  {t("settings.addProvider.shadowHomePathHint")}
                 </span>
                 <input
                   value={shadowHomePath}
@@ -472,27 +491,29 @@ export function AddProviderDialog({
               </label>
               {entry.installPackage && !detectedAgent && (
                 <p className="rounded-(--radius-sm) border border-border-subtle bg-surface px-3 py-2 text-xs text-text-tertiary">
-                  Pult installs <span className="font-mono">{entry.installPackage}</span> into its
-                  own npm folder (no admin rights) and downloads a portable Node runtime if this
-                  machine has none, then tests the agent.
+                  {t("settings.addProvider.installHint", { package: entry.installPackage })}
                 </p>
               )}
               {manualMissing && (
                 <p className="rounded-(--radius-sm) border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning">
-                  {entry.displayName} was not found on PATH and has no automatic installer.{" "}
-                  {entry.manualInstallHint ?? "Install its CLI first."} Or enter the absolute path
-                  to its executable above.
+                  {t("settings.addProvider.manualMissing", {
+                    name: entry.displayName,
+                    hint: entry.manualInstallHint
+                      ? t(entry.manualInstallHint)
+                      : t("settings.addProvider.installCliFirst"),
+                  })}
                 </p>
               )}
               {entry.apiKeyEnv && (
                 <label className="block">
                   <span className="text-sm font-medium text-text-primary">
-                    API key <span className="font-normal text-text-tertiary">(optional)</span>
+                    {t("settings.addProvider.apiKey")}{" "}
+                    <span className="font-normal text-text-tertiary">
+                      {t("settings.addProvider.optional")}
+                    </span>
                   </span>
                   <span className="mt-0.5 block text-xs text-text-tertiary">
-                    Use an API key when the account has no Claude Code plan. Saved as{" "}
-                    <span className="font-mono">{entry.apiKeyEnv}</span> in the encrypted secret
-                    store.
+                    {t("settings.addProvider.apiKeyHint", { env: entry.apiKeyEnv })}
                   </span>
                   <input
                     type="password"
@@ -515,7 +536,7 @@ export function AddProviderDialog({
             onClick={onClose}
             className="h-8 rounded-(--radius-sm) px-3 text-xs text-text-tertiary transition hover:bg-hover hover:text-text-secondary"
           >
-            Cancel
+            {t("common.cancel")}
           </button>
           <div className="flex items-center gap-2">
             {step > 0 && (
@@ -527,7 +548,7 @@ export function AddProviderDialog({
                 }}
                 className="flex h-8 items-center gap-1 rounded-(--radius-sm) border border-border-strong px-3 text-xs text-text-secondary transition hover:bg-hover"
               >
-                <ArrowLeft size={13} /> Back
+                <ArrowLeft size={13} /> {t("common.back")}
               </button>
             )}
             {step < 2 ? (
@@ -536,7 +557,7 @@ export function AddProviderDialog({
                 onClick={next}
                 className="h-8 rounded-(--radius-sm) bg-accent px-4 text-xs font-medium text-accent-fg transition hover:brightness-110"
               >
-                Next
+                {t("settings.addProvider.next")}
               </button>
             ) : (
               <button
@@ -546,12 +567,12 @@ export function AddProviderDialog({
                 className="h-8 rounded-(--radius-sm) bg-accent px-4 text-xs font-medium text-accent-fg transition hover:brightness-110 disabled:opacity-60"
               >
                 {installing
-                  ? "Installing…"
+                  ? t("settings.addProvider.installing")
                   : saving
-                    ? "Connecting…"
+                    ? t("settings.addProvider.connecting")
                     : entry.installPackage && !detectedAgent
-                      ? "Install & connect"
-                      : "Add instance"}
+                      ? t("settings.addProvider.installConnect")
+                      : t("settings.providers.addInstance")}
               </button>
             )}
           </div>

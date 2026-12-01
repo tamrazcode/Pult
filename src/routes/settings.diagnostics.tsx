@@ -287,7 +287,7 @@ export function ProcessesDiagnostics() {
           {node.children.length > 0 ? (
             <button
               onClick={toggle}
-              aria-label={isCollapsed ? "Expand" : "Collapse"}
+              aria-label={isCollapsed ? t("common.expand") : t("common.collapse")}
               className="flex h-4 w-4 shrink-0 items-center justify-center text-text-tertiary"
             >
               {isCollapsed ? <ChevronRight size={11} /> : <ChevronDown size={11} />}

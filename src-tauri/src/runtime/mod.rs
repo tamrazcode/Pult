@@ -299,6 +299,8 @@ struct Inner {
     /// Full elicitation surfaces still awaiting an answer, for resync after a
     /// listener gap (the persisted transcript has no requestId).
     pending_elicitations: HashMap<(String, String), ElicitationRequestPayload>,
+    /// MCP-originated `ask_user` waiters keyed by (run_id, request_id) -> (thread_id, tx).
+    mcp_elicitations: HashMap<(String, String), (String, McpElicitationSender)>,
     /// Hidden wake/continuation runs: the agent may echo the prompt as a
     /// user_message_chunk; that echo must never become a visible bubble.
     hidden_runs: std::collections::HashSet<String>,
@@ -467,6 +469,7 @@ impl AgentRuntime {
                 cancelling_runs: std::collections::HashSet::new(),
                 pending_requests: std::collections::HashSet::new(),
                 pending_elicitations: HashMap::new(),
+                mcp_elicitations: HashMap::new(),
                 hidden_runs: std::collections::HashSet::new(),
                 capabilities: HashMap::new(),
                 permission_modes: HashMap::new(),

@@ -28,20 +28,22 @@ export function ChatColumn({ title, threadId }: { title?: string; threadId?: str
   );
   const runs = useRunsStore((s) => (threadId ? s.runsByThread[threadId] : undefined));
   const activeRun = activeRunForThread(runs);
-  const activeView = useRunsStore((s) => (activeRun ? s.viewsByRun[activeRun.id] : undefined));
   const parentWorking = activeRun?.status === "running";
-  let ambientKind = "idle";
-  if (parentWorking && activeView) {
-    const current = [...activeView.items]
-      .reverse()
-      .find(
-        (item) =>
-          (item.type === "tool" && (item.status === "pending" || item.status === "in_progress")) ||
-          (item.type === "thought" && item.streaming),
-      );
-    if (current?.type === "tool") ambientKind = normalizeToolKind(current);
-    else if (current?.type === "thought") ambientKind = "thought";
-  }
+  const ambientKind = useRunsStore((s) => {
+    if (!parentWorking || !activeRun) return "idle";
+    const view = s.viewsByRun[activeRun.id];
+    if (!view) return "idle";
+    for (let i = view.items.length - 1; i >= 0; i -= 1) {
+      const item = view.items[i]!;
+      if (item.type === "tool" && (item.status === "pending" || item.status === "in_progress")) {
+        return normalizeToolKind(item);
+      }
+      if (item.type === "thought" && item.streaming) {
+        return "thought";
+      }
+    }
+    return "idle";
+  });
 
   if (!threadId) {
     return (

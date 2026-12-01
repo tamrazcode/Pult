@@ -24,11 +24,7 @@ export function BottomTerminalDrawer({ threadId }: { threadId: string | null }) 
   const clamp = (value: number) => Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, value));
 
   return (
-    <div
-      data-bottom-terminal
-      className="flex shrink-0 flex-col overflow-hidden border-t border-border-subtle"
-      style={{ height }}
-    >
+    <div data-bottom-terminal className="bento-island flex shrink-0 flex-col" style={{ height }}>
       <div
         aria-hidden
         className="h-1 shrink-0 cursor-ns-resize touch-none hover:bg-accent/20"

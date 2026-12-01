@@ -2,12 +2,14 @@
    in tokens.css is the dark default. Text pairs are chosen for WCAG ≥ 4.5:1
    against canvas/surface (verified by tests/theme-contrast.test.ts). */
 [data-theme="light"] {
+  --shell-bg: #f0f1f4;
   --canvas: #ffffff;
-  --panel-bg: #f7f7f8;
-  --chrome: #fafafa;
-  --surface: #f5f5f5;
-  --surface-raised: #f0f0f0;
+  --panel-bg: #f0f1f4;
+  --chrome: #f7f8fa;
+  --surface: #f5f6f8;
+  --surface-raised: #eceef2;
   --input: #ffffff;
+  --bento-shadow: 0 1px 2px rgb(0 0 0 / 5%), 0 10px 24px -14px rgb(0 0 0 / 12%);
   --hover: rgba(0, 0, 0, 0.04);
   --active: rgba(0, 0, 0, 0.07);
   --border-subtle: rgba(0, 0, 0, 0.08);

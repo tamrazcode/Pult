@@ -114,7 +114,6 @@ function ThreadRow({
   thread,
   active,
   unread,
-  draft,
   onNavigate,
   onStar,
   renaming,
@@ -124,7 +123,6 @@ function ThreadRow({
   thread: Thread;
   active: boolean;
   unread: boolean;
-  draft: boolean;
   onNavigate: () => void;
   onStar: () => void;
   renaming: boolean;
@@ -132,6 +130,13 @@ function ThreadRow({
   onContextMenu: (event: React.MouseEvent) => void;
 }) {
   const t = useT();
+  const draft = useDraftsStore((s) =>
+    Boolean(
+      s.byThread[thread.id]?.trim() ||
+      s.attachments[thread.id]?.images.length ||
+      s.attachments[thread.id]?.files.length,
+    ),
+  );
   // A parked approval or elicitation is not "working": the user must see
   // which thread is waiting for a decision even from another thread.
   const waiting = useRunsStore((s) => s.waitingThreadIds.has(thread.id));
@@ -319,8 +324,6 @@ export function Sidebar({ width }: { width: number }) {
   const threads = useThreadsStore((s) => s.threads);
   const unreadIds = useThreadsStore((s) => s.unreadIds);
   const collapsedProjects = useUiStore((s) => s.collapsedProjects);
-  const drafts = useDraftsStore((s) => s.byThread);
-  const attachmentDrafts = useDraftsStore((s) => s.attachments);
   const activeThreadId = useThreadsStore((s) => s.activeThreadId);
   const router = useRouter();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
@@ -654,11 +657,8 @@ export function Sidebar({ width }: { width: number }) {
   };
 
   return (
-    <aside
-      style={{ width }}
-      className="glass-panel flex h-full shrink-0 flex-col border-r border-border-subtle bg-panel"
-    >
-      <div data-tauri-drag-region className="flex h-10 shrink-0 items-center gap-3 px-3">
+    <aside style={{ width }} className="glass-panel flex h-full shrink-0 flex-col bg-panel">
+      <div data-tauri-drag-region className="flex h-10 shrink-0 items-center gap-3 px-3 pt-1">
         <SidebarToggleButton />
         <span data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-1">
           <PultLogo className="h-6 w-6 shrink-0 text-text-primary" />
@@ -684,7 +684,19 @@ export function Sidebar({ width }: { width: number }) {
         </button>
       </div>
 
-      <div ref={filterRef} className="relative flex items-center gap-2 px-3 py-3">
+      <div className="px-3 pt-2 pb-1">
+        <button
+          type="button"
+          aria-label={t("sidebar.newThread")}
+          onClick={() => newThread(null)}
+          className="flex h-9 w-full items-center gap-2 rounded-(--radius-sm) border border-border-subtle bg-surface/70 px-3 text-xs font-medium text-text-primary transition hover:border-border-strong hover:bg-hover"
+        >
+          <Plus size={14} className="shrink-0 text-text-secondary" />
+          <span className="truncate">{t("sidebar.newThread")}</span>
+        </button>
+      </div>
+
+      <div ref={filterRef} className="relative flex items-center gap-2 px-3 py-2">
         <div className="relative min-w-0 flex-1">
           <Search
             size={13}
@@ -748,21 +760,12 @@ export function Sidebar({ width }: { width: number }) {
         >
           <FolderPlus size={15} />
         </button>
-        <button
-          type="button"
-          aria-label={t("sidebar.newThread")}
-          title={t("sidebar.newThread")}
-          onClick={() => newThread(null)}
-          className="flex h-8 w-8 items-center justify-center rounded-(--radius-sm) text-text-tertiary transition hover:bg-hover hover:text-text-secondary"
-        >
-          <SquarePen size={15} />
-        </button>
       </div>
 
       <nav
         ref={navRef}
         onScroll={onScroll}
-        className="min-h-0 flex-1 overflow-y-auto px-2 pb-4"
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-4"
         aria-label={t("sidebar.threads")}
       >
         <div style={{ height: totalHeight, position: "relative" }}>
@@ -778,11 +781,6 @@ export function Sidebar({ width }: { width: number }) {
                     thread={thread}
                     active={pathname === `/thread/${thread.id}` || activeThreadId === thread.id}
                     unread={unreadSet.has(thread.id)}
-                    draft={Boolean(
-                      drafts[thread.id]?.trim() ||
-                      attachmentDrafts[thread.id]?.images.length ||
-                      attachmentDrafts[thread.id]?.files.length,
-                    )}
                     onNavigate={() => openThread(thread)}
                     onStar={() =>
                       void useThreadsStore.getState().setThreadPinned(thread.id, !thread.pinned)

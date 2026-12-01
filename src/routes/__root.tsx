@@ -444,10 +444,16 @@ function RootLayout() {
 
   return (
     <div
-      className="relative flex h-screen flex-col overflow-hidden bg-canvas text-text-primary"
+      className={`relative flex h-screen flex-col overflow-hidden text-text-primary ${
+        onboarding ? "bg-canvas" : "bg-shell"
+      }`}
       onContextMenu={openContextMenu}
     >
-      <div className="flex min-h-0 flex-1">
+      <div
+        className={`flex min-h-0 flex-1 ${
+          onboarding ? "" : `py-2 pr-2 ${sidebarOpen ? "" : "pl-2"}`
+        }`}
+      >
         <div
           aria-hidden={!sidebarOpen || onboarding}
           className={`shrink-0 overflow-hidden ${
@@ -469,8 +475,17 @@ function RootLayout() {
             onDragChange={setResizing}
           />
         )}
-        <main className="flex min-w-0 flex-1 flex-col">
-          <Outlet />
+        <main className="flex min-h-0 min-w-0 flex-1 flex-col gap-2">
+          <div
+            data-bento-main
+            className={
+              onboarding
+                ? "flex min-h-0 flex-1 flex-col"
+                : "bento-island flex min-h-0 flex-1 flex-col"
+            }
+          >
+            <Outlet />
+          </div>
           {!onboarding && <BottomTerminalDrawer threadId={activeThreadId} />}
         </main>
         {rightPanelOpen && !onboarding && (

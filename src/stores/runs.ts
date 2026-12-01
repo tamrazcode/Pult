@@ -174,6 +174,48 @@ export function emptyRunView(streaming = false): RunView {
 
 // ---- reducer helpers ----
 
+/**
+ * Extracts a normalized PlanEntry list when an agent invokes its own native
+ * todo/plan tool (TodoWrite, todowrite, write_todos, update_plan, update_steps)
+ * so every provider updates the live PlanCard even without ACP `plan` events.
+ */
+function extractPlanFromTool(title: string, rawInput: unknown): PlanEntry[] | null {
+  if (typeof rawInput !== "object" || rawInput === null || Array.isArray(rawInput)) {
+    return null;
+  }
+  const input = rawInput as Record<string, unknown>;
+  const list = Array.isArray(input.steps)
+    ? input.steps
+    : Array.isArray(input.todos)
+      ? input.todos
+      : Array.isArray(input.plan) && /(?:todo|plan|step)/i.test(title)
+        ? input.plan
+        : null;
+  if (!list || list.length === 0) return null;
+  const entries: PlanEntry[] = [];
+  for (const raw of list) {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
+    const obj = raw as Record<string, unknown>;
+    const content = [obj.title, obj.content, obj.step, obj.description]
+      .find((v): v is string => typeof v === "string" && v.trim().length > 0)
+      ?.trim();
+    if (!content) continue;
+    const statusRaw = typeof obj.status === "string" ? obj.status.toLowerCase() : "pending";
+    const status: PlanEntry["status"] =
+      statusRaw === "completed" || statusRaw === "done"
+        ? "completed"
+        : statusRaw === "in_progress" || statusRaw === "active" || statusRaw === "running"
+          ? "in_progress"
+          : "pending";
+    entries.push({ content, status });
+  }
+  return entries.length > 0 ? entries : null;
+}
+
+/** Fold hook: provider-native todo tools update the live plan. */
+const inferPlanFromTool = (title: string, rawInput: unknown): PlanEntry[] | undefined =>
+  extractPlanFromTool(title, rawInput) ?? undefined;
+
 /** A delta already folded into a compacted snapshot replay. */
 function isCoveredDelta(view: RunView, event: AppEvent): boolean {
   return (
@@ -223,7 +265,7 @@ function closeStreamingText(items: ChatItem[]): ChatItem[] {
  * batches through one fold.
  */
 export function applyRunEvent(view: RunView, event: AppEvent): RunView {
-  const fold = createRunEventFold(view);
+  const fold = createRunEventFold(view, inferPlanFromTool);
   fold.push(event);
   return fold.finish();
 }
@@ -608,7 +650,7 @@ export const useRunsStore = create<RunsState>((set, get) => ({
           (view.hydratedThroughSeq === undefined || compactedThrough > view.hydratedThroughSeq)
         ) {
           view = emptyRunView(false);
-          const fold = createRunEventFold(view);
+          const fold = createRunEventFold(view, inferPlanFromTool);
           for (const event of runEvents) {
             fold.push(event);
             applied.add(event.id);
@@ -622,7 +664,7 @@ export const useRunsStore = create<RunsState>((set, get) => ({
             applied.add(event.id);
             continue;
           }
-          fold ??= createRunEventFold(view);
+          fold ??= createRunEventFold(view, inferPlanFromTool);
           fold.push(event);
           applied.add(event.id);
         }
@@ -793,7 +835,7 @@ export const useRunsStore = create<RunsState>((set, get) => ({
           seen.add(event.id);
           continue;
         }
-        fold ??= createRunEventFold(view ?? emptyRunView(true));
+        fold ??= createRunEventFold(view ?? emptyRunView(true), inferPlanFromTool);
         fold.push(event);
         seen.add(event.id);
         if (event.kind === "run_finished") settleRun(event);

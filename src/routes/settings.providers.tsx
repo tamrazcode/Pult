@@ -26,7 +26,7 @@ import { preflightInstances, readCachedChecks } from "../lib/providerChecks";
 import type { CachedCheck } from "../lib/providerChecks";
 import { useUiStore } from "../stores/ui";
 import { useSettingsStore } from "../stores/settings";
-import { localizeIpcError, translate, useT } from "../lib/i18n";
+import { localizeIpcError, plural, translate, useT } from "../lib/i18n";
 import { AddProviderDialog } from "../components/settings/AddProviderDialog";
 import { SignInActions } from "../components/settings/SignInActions";
 import { ProviderLogo } from "../components/chat/ProviderLogo";
@@ -324,7 +324,7 @@ function ProvidersSettings() {
     if (!selected) return;
     const key = apiKeyDraft.trim();
     if (!key) {
-      setSaveError("Enter an Anthropic API key.");
+      setSaveError(t("settings.providers.errorApiKeyRequired"));
       return;
     }
     setSaveError(null);
@@ -696,10 +696,10 @@ function ProvidersSettings() {
               {isClaude && (
                 <div className="mt-3 rounded-(--radius-md) border border-border-subtle bg-surface p-3">
                   <p className="text-xs font-semibold tracking-wider text-text-tertiary uppercase">
-                    Claude account
+                    {t("settings.providers.claudeAccount")}
                   </p>
                   <p className="mt-1 text-xs text-text-tertiary">
-                    Claude Code needs a Claude Pro/Max/Ultra plan or an Anthropic API key.
+                    {t("settings.providers.claudeAccountHint")}
                   </p>
                   <div className="mt-2 flex gap-2">
                     <input
@@ -717,7 +717,7 @@ function ProvidersSettings() {
                       onClick={() => void saveClaudeKey()}
                       className="flex h-8 shrink-0 items-center rounded-(--radius-sm) bg-accent px-3 text-xs font-medium text-accent-fg transition hover:brightness-110"
                     >
-                      Save &amp; connect
+                      {t("settings.providers.saveConnect")}
                     </button>
                   </div>
                   <button
@@ -725,7 +725,7 @@ function ProvidersSettings() {
                     onClick={startClaudeLogin}
                     className="mt-2 flex h-8 items-center gap-1.5 rounded-(--radius-sm) border border-border-strong px-3 text-xs text-text-secondary transition hover:bg-hover"
                   >
-                    Sign in with Claude
+                    {t("settings.providers.signInWithClaude")}
                   </button>
                 </div>
               )}
@@ -750,9 +750,7 @@ function ProvidersSettings() {
               </div>
 
               <p className="mt-2 text-xs leading-snug text-text-tertiary">
-                Native subagent steps appear only when the provider exposes them in ACP
-                <span className="font-mono"> _meta</span>. Otherwise Pult shows ordinary tool calls
-                and never invents progress.
+                {t("settings.providers.nativeSubagents")}
               </p>
 
               <button
@@ -817,14 +815,14 @@ function ProvidersSettings() {
               )}
 
               <p className="mt-5 text-xs font-semibold tracking-wider text-text-tertiary uppercase">
-                Provider home
+                {t("settings.providers.providerHome")}
               </p>
               <p className="mt-0.5 text-xs text-text-tertiary">
-                Config directory for this provider; the shadow path wins when set.
+                {t("settings.providers.providerHomeHint")}
               </p>
               <div className="mt-1.5 space-y-2">
                 <input
-                  aria-label="Home path"
+                  aria-label={t("settings.providers.homePath")}
                   value={homeDraft ? homeDraft.home : (selected.homePath ?? "")}
                   onChange={(e) =>
                     setHomeDraft({
@@ -836,7 +834,7 @@ function ProvidersSettings() {
                   className="h-8 w-full rounded-(--radius-sm) border border-border-subtle bg-(--input) px-2 font-mono text-sm text-text-primary focus:outline-none"
                 />
                 <input
-                  aria-label="Shadow home path"
+                  aria-label={t("settings.providers.shadowHomePath")}
                   value={homeDraft ? homeDraft.shadow : (selected.shadowHomePath ?? "")}
                   onChange={(e) =>
                     setHomeDraft({
@@ -844,7 +842,7 @@ function ProvidersSettings() {
                       shadow: e.target.value,
                     })
                   }
-                  placeholder="Optional shadow profile"
+                  placeholder={t("settings.providers.shadowPlaceholder")}
                   className="h-8 w-full rounded-(--radius-sm) border border-border-subtle bg-(--input) px-2 font-mono text-sm text-text-primary focus:outline-none"
                 />
                 {homeDraft &&
@@ -870,10 +868,10 @@ function ProvidersSettings() {
               <div className="mt-5 flex items-start justify-between gap-2">
                 <div>
                   <p className="text-xs font-semibold tracking-wider text-text-tertiary uppercase">
-                    Environment
+                    {t("settings.providers.environment")}
                   </p>
                   <p className="mt-0.5 text-xs text-text-tertiary">
-                    API keys, base URLs, and other per-instance CLI settings.
+                    {t("settings.providers.environmentHint")}
                   </p>
                 </div>
                 <button
@@ -883,7 +881,7 @@ function ProvidersSettings() {
                   }
                   className="flex h-7 shrink-0 items-center gap-1 rounded-(--radius-sm) border border-border-subtle px-2 text-xs text-text-secondary transition hover:bg-hover"
                 >
-                  <Plus size={12} /> Add variable
+                  <Plus size={12} /> {t("settings.providers.addVariable")}
                 </button>
               </div>
               <div className="mt-2 space-y-2">
@@ -911,7 +909,11 @@ function ProvidersSettings() {
                           ),
                         )
                       }
-                      placeholder={row.hasValue ? (row.masked ?? "••••") : "value"}
+                      placeholder={
+                        row.hasValue
+                          ? (row.masked ?? "••••")
+                          : t("settings.providers.valuePlaceholder")
+                      }
                       className="h-7 min-w-0 flex-1 rounded-(--radius-sm) border border-border-subtle bg-(--input) px-2 font-mono text-xs text-text-primary focus:outline-none"
                     />
                     <label className="flex shrink-0 items-center gap-1 text-xs text-text-tertiary">
@@ -926,11 +928,11 @@ function ProvidersSettings() {
                           )
                         }
                       />
-                      Secret
+                      {t("settings.providers.secret")}
                     </label>
                     <button
                       type="button"
-                      aria-label="Remove variable"
+                      aria-label={t("settings.providers.removeVariable")}
                       onClick={() => setEnvDraft((rows) => rows.filter((_, i) => i !== index))}
                       className="flex h-7 w-7 shrink-0 items-center justify-center rounded-(--radius-sm) text-text-tertiary transition hover:bg-hover hover:text-danger"
                     >
@@ -954,11 +956,10 @@ function ProvidersSettings() {
               <div className="mt-5 flex items-center justify-between gap-2">
                 <div>
                   <p className="text-xs font-semibold tracking-wider text-text-tertiary uppercase">
-                    Models
+                    {t("settings.providers.models")}
                   </p>
                   <p className="mt-0.5 text-xs text-text-tertiary">
-                    {modelItems.length} model{modelItems.length === 1 ? "" : "s"} reported by the
-                    agent.
+                    {plural("settings.providers.modelsReported", modelItems.length)}
                   </p>
                 </div>
                 <button
@@ -973,7 +974,7 @@ function ProvidersSettings() {
                   }
                   className="h-7 shrink-0 rounded-(--radius-sm) px-2 text-xs text-text-tertiary transition hover:bg-hover hover:text-text-secondary disabled:opacity-40"
                 >
-                  Disable all
+                  {t("settings.providers.disableAll")}
                 </button>
               </div>
               <div className="mt-2 space-y-0.5">
@@ -988,7 +989,9 @@ function ProvidersSettings() {
                       <button
                         type="button"
                         aria-label={
-                          favorite ? `Unfavorite ${model.name}` : `Favorite ${model.name}`
+                          favorite
+                            ? t("settings.providers.unfavorite", { name: model.name })
+                            : t("settings.providers.favorite", { name: model.name })
                         }
                         onClick={() => selected && toggleFavoriteModel(selected.id, model.value)}
                         className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-(--radius-sm) transition hover:bg-active ${
@@ -1005,7 +1008,7 @@ function ProvidersSettings() {
                       </div>
                       <button
                         type="button"
-                        aria-label={`Move ${model.name} up`}
+                        aria-label={t("settings.providers.moveUp", { name: model.name })}
                         onClick={() => moveModel(model.value, -1)}
                         className="flex h-6 w-6 shrink-0 items-center justify-center rounded-(--radius-sm) text-text-tertiary transition hover:bg-active hover:text-text-secondary"
                       >
@@ -1013,7 +1016,7 @@ function ProvidersSettings() {
                       </button>
                       <button
                         type="button"
-                        aria-label={`Move ${model.name} down`}
+                        aria-label={t("settings.providers.moveDown", { name: model.name })}
                         onClick={() => moveModel(model.value, 1)}
                         className="flex h-6 w-6 shrink-0 items-center justify-center rounded-(--radius-sm) text-text-tertiary transition hover:bg-active hover:text-text-secondary"
                       >
@@ -1021,7 +1024,14 @@ function ProvidersSettings() {
                       </button>
                       <Toggle
                         on={!off}
-                        label={`${off ? "Enable" : "Disable"} ${model.name}`}
+                        label={t(
+                          off
+                            ? "settings.providers.enableModel"
+                            : "settings.providers.disableModel",
+                          {
+                            name: model.name,
+                          },
+                        )}
                         onClick={() => selected && toggleModelEnabled(selected.id, model.value)}
                       />
                     </div>
@@ -1029,7 +1039,7 @@ function ProvidersSettings() {
                 })}
                 {modelItems.length === 0 && (
                   <p className="rounded-(--radius-md) border border-border-subtle bg-surface px-3 py-2 text-xs text-text-tertiary">
-                    This provider has not reported a model list yet. Check the connection first.
+                    {t("settings.providers.noModels")}
                   </p>
                 )}
               </div>
