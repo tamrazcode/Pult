@@ -86,7 +86,7 @@ export function threadTimelineItems(
 export function latestThreadPlan(
   runs: Run[] | undefined,
   views: Record<string, RunView>,
-): PlanEntry[] | undefined {
+): { runId: string; entries: PlanEntry[] } | undefined {
   if (!runs || runs.length === 0) return undefined;
   let latest: Run | undefined;
   for (const run of runs) {
@@ -95,7 +95,8 @@ export function latestThreadPlan(
     if (views[run.id]?.plan === undefined) continue;
     if (!latest || run.idx > latest.idx) latest = run;
   }
-  return latest ? views[latest.id]?.plan : undefined;
+  const entries = latest ? views[latest.id]?.plan : undefined;
+  return latest && entries ? { runId: latest.id, entries } : undefined;
 }
 
 export interface ThreadTimeline {
@@ -108,6 +109,8 @@ export interface ThreadTimeline {
   view: RunView | undefined;
   /** Latest plan across the whole thread, so later runs keep showing it. */
   plan: PlanEntry[] | undefined;
+  /** Run whose end the plan card belongs to (keeps it in transcript order). */
+  planRunId: string | undefined;
 }
 
 const NO_VIEW_REFS: Array<RunView | undefined> = [];
@@ -140,13 +143,14 @@ export function useThreadTimeline(threadId: string | undefined): ThreadTimeline 
     [runs, views],
   );
   const activeRun = activeRunForThread(runs);
-  const plan = useMemo(() => latestThreadPlan(runs, views), [runs, views]);
+  const latestPlan = useMemo(() => latestThreadPlan(runs, views), [runs, views]);
   return {
     runs,
     views,
     entries,
     activeRun,
     view: activeRun ? views[activeRun.id] : undefined,
-    plan,
+    plan: latestPlan?.entries,
+    planRunId: latestPlan?.runId,
   };
 }

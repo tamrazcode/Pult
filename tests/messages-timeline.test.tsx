@@ -218,6 +218,36 @@ describe("MessagesTimeline", () => {
     expect(screen.queryByText("Verify build")).toBeNull();
   });
 
+  it("keeps a finished plan inside its run instead of the composer edge", () => {
+    useRunsStore.setState({
+      runsByThread: { th: [run("r1", "finished", 0), run("r2", "finished", 1)] },
+      viewsByRun: {
+        r1: {
+          items: [{ type: "assistant", text: "first answer", streaming: false }],
+          streaming: false,
+          stopReason: "end_turn",
+          plan: [{ content: "Plan step", status: "completed" }],
+        },
+        r2: {
+          items: [
+            { type: "user", text: "second prompt", images: [] },
+            { type: "assistant", text: "second answer", streaming: false },
+          ],
+          streaming: false,
+          stopReason: "end_turn",
+        },
+      },
+    });
+
+    render(<MessagesTimeline threadId="th" />);
+
+    const planStep = screen.getByText("Plan step");
+    const secondPrompt = screen.getByText("second prompt");
+    expect(
+      planStep.compareDocumentPosition(secondPrompt) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
   it("reserves the measured composer height below the transcript", () => {
     useRunsStore.setState({
       runsByThread: { th: [run("r1", "finished", 0)] },

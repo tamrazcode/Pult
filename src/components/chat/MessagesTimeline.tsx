@@ -23,7 +23,7 @@ import {
   isNativeSubagentItem,
   nativeSubagentInfo,
 } from "../../lib/nativeSubagents";
-import type { DelegatedTask, RunStatus, TranscriptImage } from "../../lib/types";
+import type { DelegatedTask, PlanEntry, RunStatus, TranscriptImage } from "../../lib/types";
 import { useSettingsStore } from "../../stores/settings";
 import { useUiStore } from "../../stores/ui";
 import type { ChatItem, CompactionChatItem, RunView } from "../../stores/runs";
@@ -94,7 +94,7 @@ export function MessagesTimeline({
 }) {
   const clearance = composerOverlay ? Math.max(160, composerClearance + 24) : 0;
   const t = useT();
-  const { runs, views, entries, activeRun, view, plan } = useThreadTimeline(threadId);
+  const { runs, views, entries, activeRun, view, plan, planRunId } = useThreadTimeline(threadId);
   const runId = activeRun?.id;
   const pendingUser = useRunsStore((s) => (threadId ? s.pendingUserByThread[threadId] : undefined));
   const subagents = useThreadSubagents(threadId);
@@ -458,6 +458,8 @@ export function MessagesTimeline({
               streaming={view.streaming}
               checkpoints={checkpoints}
               restoringCheckpoint={restoringCheckpoint}
+              plan={plan}
+              planRunId={planRunId}
             />
           )}
 
@@ -485,7 +487,10 @@ export function MessagesTimeline({
             </div>
           )}
 
-          {plan && plan.length > 0 && <PlanCard entries={plan} />}
+          {plan &&
+            plan.length > 0 &&
+            planRunId &&
+            !entries.some((entry) => entry.runId === planRunId) && <PlanCard entries={plan} />}
 
           {view.pendingApproval && runId && (
             <ApprovalCard runId={runId} approval={view.pendingApproval} />
@@ -610,6 +615,8 @@ function TimelineRows({
   streaming,
   checkpoints,
   restoringCheckpoint,
+  plan,
+  planRunId,
 }: {
   threadId: string;
   entries: TimelineEntry[];
@@ -624,6 +631,8 @@ function TimelineRows({
   streaming?: boolean;
   checkpoints: string[];
   restoringCheckpoint: string | null;
+  plan?: PlanEntry[];
+  planRunId?: string;
 }) {
   const rows: ReactNode[] = [];
   const renderedNative = new Set<string>();
@@ -759,6 +768,15 @@ function TimelineRows({
             streaming={streaming === true && segment.runId === activeRunId}
             threadId={threadId}
           />
+        </div>,
+      );
+    }
+    // The plan belongs to the run that published it: it sits at that run's
+    // end and scrolls with history instead of hanging over the composer.
+    if (plan && plan.length > 0 && planRunId === segment.runId) {
+      rows.push(
+        <div key={`plan-${segment.runId}`}>
+          <PlanCard entries={plan} />
         </div>,
       );
     }
