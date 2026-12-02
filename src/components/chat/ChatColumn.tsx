@@ -1,6 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { ChatHeader } from "./ChatHeader";
-import { ComposerActivity } from "./ComposerActivity";
 import { FleetStrip } from "./FleetStrip";
 import { MessagesTimeline } from "./MessagesTimeline";
 import { Composer } from "./Composer";
@@ -9,8 +8,7 @@ import { NewChatEmptyState } from "./NewChatEmptyState";
 import { ProjectInfoWidget } from "../layout/ProjectInfoWidget";
 import { ElicitationModal } from "./ElicitationModal";
 import { runsRespondElicitation } from "../../lib/ipc";
-import { normalizeToolKind } from "../../lib/toolDetails";
-import { activeRunForThread, useRunsStore } from "../../stores/runs";
+import { useRunsStore } from "../../stores/runs";
 import { useUiStore } from "../../stores/ui";
 import { useThreadsStore } from "../../stores/threads";
 
@@ -28,7 +26,6 @@ export function ChatColumn({ title, threadId }: { title?: string; threadId?: str
       s.runsByThread[threadId]?.some((run) => run.id === s.activeElicitation?.runId),
     ),
   );
-  const runs = useRunsStore((s) => (threadId ? s.runsByThread[threadId] : undefined));
   const overlayRef = useRef<HTMLDivElement>(null);
   const [overlayHeight, setOverlayHeight] = useState(0);
   // The glass composer floats over the transcript; its height grows with the
@@ -42,24 +39,6 @@ export function ChatColumn({ title, threadId }: { title?: string; threadId?: str
     measure();
     return () => observer.disconnect();
   }, [threadId]);
-  const activeRun = activeRunForThread(runs);
-  const parentWorking = activeRun?.status === "running";
-  const ambientKind = useRunsStore((s) => {
-    if (!parentWorking || !activeRun) return "idle";
-    const view = s.viewsByRun[activeRun.id];
-    if (!view) return "idle";
-    for (let i = view.items.length - 1; i >= 0; i -= 1) {
-      const item = view.items[i]!;
-      if (item.type === "tool" && (item.status === "pending" || item.status === "in_progress")) {
-        return normalizeToolKind(item);
-      }
-      if (item.type === "thought" && item.streaming) {
-        return "thought";
-      }
-    }
-    return "idle";
-  });
-
   if (!threadId) {
     return (
       <div className="flex min-h-0 min-w-[400px] flex-1 flex-col bg-canvas">
@@ -72,9 +51,6 @@ export function ChatColumn({ title, threadId }: { title?: string; threadId?: str
     <FileDropZone className="relative flex min-h-0 min-w-[400px] flex-1 flex-col bg-canvas">
       <ChatHeader title={title} threadId={threadId} />
       <div className="relative flex min-h-0 flex-1 flex-col">
-        {/* Living ASCII field behind the transcript and frosted composer; it
-            follows the current smart-row action. Painted first so text stays on top. */}
-        {!isSubagent && <ComposerActivity kind={ambientKind} active={parentWorking} />}
         <div className="relative flex min-h-0 flex-1 flex-col">
           <FleetStrip threadId={threadId} />
           <MessagesTimeline

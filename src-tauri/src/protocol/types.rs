@@ -220,6 +220,20 @@ pub struct ClientCapabilities {
     pub terminal: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<AuthCapability>,
+    /// ACP `elicitation/form` + `elicitation/url`: lets agents (OpenCode's
+    /// Question tool included) ask the user through Pult's modal instead of
+    /// falling back to "cannot be shown in this client".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elicitation: Option<ElicitationCapability>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ElicitationCapability {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<serde_json::Value>,
 }
 
 /// `$defs/AuthCapability`-shaped `{ terminal: bool }`.
@@ -270,6 +284,10 @@ impl ClientCapabilities {
             }),
             terminal: Some(true),
             auth: Some(AuthCapability { terminal: true }),
+            elicitation: Some(ElicitationCapability {
+                form: Some(serde_json::json!({})),
+                url: Some(serde_json::json!({})),
+            }),
         }
     }
 }
@@ -1206,6 +1224,13 @@ mod tests {
         let wait: WaitForTerminalExitResult =
             serde_json::from_value(json!({"exitCode": 2, "signal": null})).expect("wait result");
         assert_eq!(wait.exit_code, Some(2));
+    }
+
+    #[test]
+    fn pult_advertises_form_and_url_elicitation() {
+        let value = serde_json::to_value(ClientCapabilities::pult_v1()).expect("capabilities");
+        assert!(value["elicitation"]["form"].is_object());
+        assert!(value["elicitation"]["url"].is_object());
     }
 
     #[test]

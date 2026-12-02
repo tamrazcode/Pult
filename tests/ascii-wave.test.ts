@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  activityValue,
   ambientValue,
   cellBrightness,
   cellGlyph,
@@ -103,23 +102,6 @@ describe("asciiWave", () => {
     // Far from active effects, effectValue drops to ~0 while ambient cellBrightness remains >= 0.2.
     expect(effectValue(5000, 5000, 600, pointer, [pulse], trail)).toBeLessThan(1e-6);
     expect(cellBrightness(5000, 5000, 600, pointer, [pulse], trail)).toBeGreaterThanOrEqual(0.2);
-  });
-
-  it("lights the activity field only while the agent works and moves per kind", () => {
-    const width = 600;
-    const idle = activityValue(300, 40, width, 1_000, "execute", false);
-    const execute = activityValue(300, 40, width, 1_000, "execute", true);
-    expect(execute).toBeGreaterThan(idle);
-
-    const scanA = activityValue(300, 40, width, 0, "search", true);
-    const scanB = activityValue(300, 40, width, 1_000, "search", true);
-    expect(Math.abs(scanA - scanB)).toBeGreaterThan(0.2);
-
-    for (const kind of ["execute", "search", "edit", "fetch", "read", "thought", "other"]) {
-      const value = activityValue(120, 40, width, 2_000, kind, true);
-      expect(value).toBeGreaterThanOrEqual(0);
-      expect(value).toBeLessThanOrEqual(1);
-    }
   });
 
   it("returns a space for dim cells and a non-space glyph for bright cells", () => {
