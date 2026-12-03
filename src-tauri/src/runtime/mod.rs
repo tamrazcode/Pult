@@ -329,6 +329,15 @@ struct Inner {
 /// A direct child of an agent process that appeared during the run and may
 /// outlive it. Best-effort: the OS tree cannot tell a background command from
 /// an internal helper, so short exits are ignored and an active run wins.
+/// OS helpers that ride along with console/webview children: they are never a
+/// background command and must not wake the thread.
+fn is_native_helper(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "conhost" | "conhost.exe" | "openconsole.exe" | "msedgewebview2.exe" | "wslhost.exe"
+    )
+}
+
 #[derive(Clone)]
 struct NativeWatch {
     thread_id: String,
@@ -572,7 +581,10 @@ impl AgentRuntime {
         {
             let mut watches = self.native_watches.lock().expect("native watch lock");
             for (pid, name) in children {
-                if pid == agent_pid || watches.iter().any(|watch| watch.pid == pid) {
+                if pid == agent_pid
+                    || is_native_helper(&name)
+                    || watches.iter().any(|watch| watch.pid == pid)
+                {
                     continue;
                 }
                 watches.push(NativeWatch {

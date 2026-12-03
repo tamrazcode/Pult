@@ -697,6 +697,16 @@ async fn a_background_command_wakes_the_idle_thread_exactly_once() {
     let _ = std::fs::remove_dir_all(&workspace);
 }
 
+#[test]
+fn native_helper_processes_are_ignored() {
+    assert!(super::is_native_helper("conhost.exe"));
+    assert!(super::is_native_helper("CONHOST"));
+    assert!(super::is_native_helper("msedgewebview2.exe"));
+    assert!(!super::is_native_helper("cmd.exe"));
+    assert!(!super::is_native_helper("pnpm.exe"));
+    assert!(!super::is_native_helper("powershell.exe"));
+}
+
 #[tokio::test]
 async fn a_native_process_exit_wakes_the_idle_thread_exactly_once() {
     let (runtime, _sink) = mock_runtime();
