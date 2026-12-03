@@ -702,6 +702,8 @@ fn native_helper_processes_are_ignored() {
     assert!(super::is_native_helper("conhost.exe"));
     assert!(super::is_native_helper("CONHOST"));
     assert!(super::is_native_helper("msedgewebview2.exe"));
+    assert!(super::is_native_helper("opencode.exe"));
+    assert!(super::is_native_helper("bun"));
     assert!(!super::is_native_helper("cmd.exe"));
     assert!(!super::is_native_helper("pnpm.exe"));
     assert!(!super::is_native_helper("powershell.exe"));

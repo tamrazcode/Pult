@@ -334,7 +334,17 @@ struct Inner {
 fn is_native_helper(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "conhost" | "conhost.exe" | "openconsole.exe" | "msedgewebview2.exe" | "wslhost.exe"
+        "conhost"
+            | "conhost.exe"
+            | "openconsole.exe"
+            | "msedgewebview2.exe"
+            | "wslhost.exe"
+            | "opencode"
+            | "opencode.exe"
+            | "bun"
+            | "bun.exe"
+            | "pult-core.exe"
+            | "pult.exe"
     )
 }
 
@@ -577,12 +587,18 @@ impl AgentRuntime {
         if children.is_empty() {
             return;
         }
+        // A nested process of the agent binary (opencode/node) is the harness
+        // itself, not the agent's background command.
+        let root_name = crate::processes::process_name(agent_pid);
         let now = std::time::Instant::now();
         {
             let mut watches = self.native_watches.lock().expect("native watch lock");
             for (pid, name) in children {
                 if pid == agent_pid
                     || is_native_helper(&name)
+                    || root_name
+                        .as_deref()
+                        .is_some_and(|root| root.eq_ignore_ascii_case(&name))
                     || watches.iter().any(|watch| watch.pid == pid)
                 {
                     continue;

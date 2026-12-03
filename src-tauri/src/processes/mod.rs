@@ -60,6 +60,15 @@ pub fn direct_children_since(root_pid: u32, created_after_ms: i64) -> Vec<(u32, 
         .collect()
 }
 
+/// Image name of one process, used to skip nested agent/harness processes.
+pub fn process_name(pid: u32) -> Option<String> {
+    let mut system = System::new();
+    system.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true);
+    system
+        .process(Pid::from_u32(pid))
+        .map(|process| process.name().to_string_lossy().into_owned())
+}
+
 /// Pids that still exist in a fresh OS snapshot.
 pub fn live_pids(pids: &[u32]) -> std::collections::HashSet<u32> {
     if pids.is_empty() {
