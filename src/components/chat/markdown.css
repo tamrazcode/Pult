@@ -82,6 +82,22 @@
   margin: 0.6em 0;
   padding-left: 1.5em;
 }
+/* Tailwind Preflight resets list-style; restore visible markers. */
+.md ul {
+  list-style: disc;
+}
+.md ol {
+  list-style: decimal;
+}
+.md ul ul {
+  list-style: circle;
+}
+.md ul ul ul {
+  list-style: square;
+}
+.md ol ol {
+  list-style: lower-alpha;
+}
 .md li {
   margin: 0.25em 0;
 }
